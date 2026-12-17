@@ -15,22 +15,16 @@
 #include <dlfcn.h>
 
 bool inject_toolbox(int pid, uint8_t * elf)
-{                                  
+{
+    /* User-facing failure notifications belong to the daemon, which knows
+     * whether this attempt is a silent Rest Mode recovery retry.  Sending a
+     * toast from here produced one "ELF failed to inject!" per retry even
+     * though a later attempt succeeded. */
     if(pid < 0 || !elf){
-        notify_send("Invalid ToolBox arguments");
         return false;
-    } 
-    bool success = true;
+    }
     const intptr_t target_proc = kernel_get_proc(pid);
-    if (target_proc != 0 && target_proc != -1)
-    {
-        if (!(success = inject_elf(pid, elf)))
-            notify_send("ELF failed to inject!");
-    }
-    else{
-        notify_send("unable to find shellui");
+    if (target_proc == 0 || target_proc == -1)
         return false;
-    }
-
-    return success;
+    return inject_elf(pid, elf);
 }

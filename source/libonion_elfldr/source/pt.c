@@ -16,6 +16,7 @@ along with this program; see the file COPYING. If not, see
 
 #include <onion/log.h>
 #include <errno.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <string.h>
@@ -49,6 +50,32 @@ along with this program; see the file COPYING. If not, see
 static uintptr_t
 pt_private_entry_rsp(uintptr_t interrupted_rsp) {
   return (interrupted_rsp & ~(uintptr_t)0xf) - (uintptr_t)0x108;
+}
+
+
+/*
+ * Signal observed in place of the expected SIGTRAP single-step stop.
+ *
+ * A thread of the target (notably a freshly respawned SceShellUI right after
+ * Rest Mode resume) can have a pending signal that the kernel delivers before
+ * the single step runs.  Continuing to single-step would run the signal
+ * handler with the hijacked register set and then restore the old registers
+ * on top of the handler's side effects, leaving the process corrupted.  We
+ * abort the remote call instead, restore the original registers, and hand the
+ * signal back to PT_DETACH so the target receives it normally.
+ */
+static volatile sig_atomic_t g_pt_delivery_signal = 0;
+
+void
+pt_clear_delivery_signal(void) {
+  g_pt_delivery_signal = 0;
+}
+
+int
+pt_take_delivery_signal(void) {
+  int sig = (int)g_pt_delivery_signal;
+  g_pt_delivery_signal = 0;
+  return sig;
 }
 
 
@@ -112,11 +139,47 @@ pt_detach(pid_t pid, int sig) {
 
 int
 pt_step(int pid) {
+  int status = 0;
+
   if(sys_ptrace(PT_STEP, pid, (caddr_t)1, 0)) {
+    if(errno == EINTR) {
+      /* A signal delivered to the tracer thread is not a stepping failure. */
+      if(sys_ptrace(PT_STEP, pid, (caddr_t)1, 0))
+        return -1;
+    } else {
+      return -1;
+    }
+  }
+
+  for(;;) {
+    if(waitpid(pid, &status, 0) >= 0) {
+      break;
+    }
+    if(errno != EINTR) {
+      return -1;
+    }
+  }
+
+  if(!WIFSTOPPED(status)) {
+    errno = ESRCH;
     return -1;
   }
 
-  if(waitpid(pid, 0, 0) < 0) {
+  if(WSTOPSIG(status) != SIGTRAP) {
+    const int sig = WSTOPSIG(status);
+    /*
+     * Job-control/group-stop signals (notably the SIGSTOP that PT_ATTACH
+     * itself injects into the target) must not be re-delivered on PT_DETACH:
+     * doing so stops the freshly resumed SceShellUI's thread group again and
+     * its Mono/UI worker threads stall.  Only genuine delivery-stop signals
+     * are handed back to the target when we abort.
+     */
+    if(sig != SIGSTOP && sig != SIGTSTP && sig != SIGTTIN && sig != SIGTTOU) {
+      if(!g_pt_delivery_signal) {
+        g_pt_delivery_signal = sig;
+      }
+    }
+    errno = EINTR;
     return -1;
   }
 
@@ -281,12 +344,11 @@ pt_call(pid_t pid, intptr_t addr, ...) {
   }
 
   /* Single-step until the remote function's final `ret` raises rsp past entry. */
+  int failed = 0;
   while((uintptr_t)jmp_reg.r_rsp <= entry_rsp) {
-    if(pt_step(pid)) {
-      return -1;
-    }
-    if(pt_getregs(pid, &jmp_reg)) {
-      return -1;
+    if(pt_step(pid) || pt_getregs(pid, &jmp_reg)) {
+      failed = 1;
+      break;
     }
   }
 
@@ -294,7 +356,7 @@ pt_call(pid_t pid, intptr_t addr, ...) {
   if(have_fpreg) {
     (void)pt_setfpregs(pid, &bak_fpreg);
   }
-  if(pt_setregs(pid, &bak_reg)) {
+  if(pt_setregs(pid, &bak_reg) || failed) {
     return -1;
   }
 
@@ -432,12 +494,11 @@ pt_syscall(pid_t pid, int sysno, ...) {
   }
 
   /* Single-step until the syscall stub's final `ret` raises rsp past entry. */
+  int failed = 0;
   while((uintptr_t)jmp_reg.r_rsp <= entry_rsp) {
-    if(pt_step(pid)) {
-      return -1;
-    }
-    if(pt_getregs(pid, &jmp_reg)) {
-      return -1;
+    if(pt_step(pid) || pt_getregs(pid, &jmp_reg)) {
+      failed = 1;
+      break;
     }
   }
 
@@ -445,7 +506,7 @@ pt_syscall(pid_t pid, int sysno, ...) {
   if(have_fpreg) {
     (void)pt_setfpregs(pid, &bak_fpreg);
   }
-  if(pt_setregs(pid, &bak_reg)) {
+  if(pt_setregs(pid, &bak_reg) || failed) {
     return -1;
   }
 
@@ -533,6 +594,9 @@ int
 pt_errno(pid_t pid) {
   intptr_t faddr = pt_resolve(pid, "9BcDykPmo1I");
   intptr_t addr = pt_call(pid, faddr);
+  if(addr <= 0) {
+    return -1;
+  }
   return pt_getint(pid, addr);
 }
 

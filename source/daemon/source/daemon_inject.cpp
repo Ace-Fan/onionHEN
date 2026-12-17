@@ -27,6 +27,7 @@
 
 extern "C" {
 bool inject_toolbox(int pid, uint8_t *elf);
+bool inject_probe(pid_t pid);
 }
 
 namespace {
@@ -102,12 +103,30 @@ constexpr const char *kShellUiReadySprx[] = {
 };
 constexpr useconds_t kSprxPollUs = 500 * 1000;
 constexpr int kSprxPollMax = 60;
-constexpr int kRestRetryMax = 4;
-constexpr useconds_t kRestRetryDelayUs[] = {
-    500 * 1000,
-    1000 * 1000,
-    2000 * 1000,
-};
+
+/*
+ * Bounded post-resume recovery window.  The ShellUI instance alive at wake can
+ * crash and be replaced by a different PID while recovery runs, and NOTE_EXEC
+ * is not guaranteed to arrive for the replacement (observed on 11.60: pid 183
+ * died after a failed injection and 190 came up with no event).  The worker
+ * therefore re-resolves the live SceShellUI on every sweep instead of burning
+ * all retries on one PID:
+ *   - a replacement PID is attempted immediately (after its own SPRX gate),
+ *   - a PID whose injection just failed gets a cooldown before being retried,
+ *   - a missing ShellUI (respawn in progress) is polled until the window ends.
+ */
+constexpr uint64_t kRestRecoveryWindowMs = 60 * 1000;
+constexpr uint32_t kRestRecoverySweepMs = 250;
+constexpr uint32_t kRestSamePidRetryMs = 250;
+constexpr uint32_t kRestFailureSettleMs = 100;
+constexpr int kRestRecoveryMaxAttempts = 80;
+constexpr int kRestInjectAttemptTimeoutMs = 15 * 1000;
+/* A resumed SceShellUI can fail single-step/syscall injection repeatedly.
+ * Rapid retries fix transient failures; a PID that still refuses after this
+ * many failures and this long is wedged, so have the system respawn it. */
+constexpr int kRestWedgeFailures = 20;
+constexpr uint64_t kRestWedgeAgeMs = 8 * 1000;
+constexpr uint32_t kRestWedgeRespawnCooldownMs = 2000;
 
 bool toolbox_sprx_loaded(pid_t pid, const char *name) {
   uint32_t handle = static_cast<uint32_t>(-1);
@@ -184,7 +203,53 @@ void toolbox_wait_kstuff() {
     sleep(1);
 }
 
-void toolbox_notify_outcome(const onion::ToolboxInjectionOutcome &outcome) {
+/*
+ * Wait until a freshly respawned SceShellUI accepts ptrace single-stepping.
+ * A full injection before that point cannot work (PT_STEP fails with EINVAL
+ * on the first hijacked syscall), so probing with a harmless remote getpid
+ * avoids loading/verifying the toolbox ELF seven times and keeps the log and
+ * notifications clean.  The probe is repeated every 150 ms up to 20 s; a dead
+ * or replaced ShellUI ends the wait early with false so the recovery loop
+ * re-resolves the live PID.
+ */
+bool toolbox_wait_steppable(pid_t pid, uint32_t gen) {
+  constexpr uint64_t kProbeWindowMs = 20 * 1000;
+  constexpr uint32_t kProbeIntervalMs = 150;
+  const uint64_t start_ms = inject_monotonic_ms();
+  int probes = 0;
+
+  for (;;) {
+    if (rest_job_cancelled(gen) || !isProcessAlive(pid)) {
+      LOG_DEBUG("rest: steppable wait aborted pid=%d probes=%d",
+                static_cast<int>(pid), probes);
+      return false;
+    }
+    if (inject_probe(pid)) {
+      LOG_DEBUG("rest: ShellUI pid=%d steppable after %d probe(s) / %llu ms",
+                static_cast<int>(pid), probes + 1,
+                static_cast<unsigned long long>(inject_monotonic_ms() -
+                                                start_ms));
+      return true;
+    }
+    ++probes;
+    const uint64_t elapsed = inject_monotonic_ms() - start_ms;
+    if (elapsed >= kProbeWindowMs) {
+      LOG_WARN("rest: ShellUI pid=%d not steppable after %d probes / %llu ms; "
+               "attempting full injection anyway",
+               static_cast<int>(pid), probes,
+               static_cast<unsigned long long>(elapsed));
+      return true;
+    }
+    uint32_t wait_ms = kProbeIntervalMs;
+    if (kProbeWindowMs - elapsed < wait_ms)
+      wait_ms = static_cast<uint32_t>(kProbeWindowMs - elapsed);
+    if (!rest_wait_ms(gen, wait_ms))
+      return false;
+  }
+}
+
+void toolbox_notify_outcome(const onion::ToolboxInjectionOutcome &outcome,
+                            bool quiet = false) {
   switch (outcome.result) {
   case onion::ToolboxInjectionResult::AlreadyReady:
     LOG_WARN("Toolbox already active in SceShellUI pid=%d",
@@ -199,35 +264,41 @@ void toolbox_notify_outcome(const onion::ToolboxInjectionOutcome &outcome) {
     break;
   case onion::ToolboxInjectionResult::TargetNotFound:
     LOG_DEBUG("rest: ensure TargetNotFound");
-    onion_notify(true, "notify.toolbox.no_shellui_pid");
+    if (!quiet)
+      onion_notify(true, "notify.toolbox.no_shellui_pid");
     break;
   case onion::ToolboxInjectionResult::InjectFailed:
     LOG_DEBUG("rest: ensure InjectFailed pid=%d",
               static_cast<int>(outcome.pid));
-    onion_notify(true, "notify.toolbox.inject_failed");
+    if (!quiet)
+      onion_notify(true, "notify.toolbox.inject_failed");
     break;
   case onion::ToolboxInjectionResult::ReadyTimeout:
     LOG_DEBUG("rest: ensure ReadyTimeout pid=%d",
               static_cast<int>(outcome.pid));
-    onion_notify(true, "notify.toolbox.load_timeout");
+    if (!quiet)
+      onion_notify(true, "notify.toolbox.load_timeout");
     break;
   case onion::ToolboxInjectionResult::TargetChanged:
     LOG_DEBUG("rest: ensure TargetChanged pid=%d",
               static_cast<int>(outcome.pid));
-    onion_notify(true, "notify.toolbox.shellui_restarted");
+    if (!quiet)
+      onion_notify(true, "notify.toolbox.shellui_restarted");
     break;
   }
 }
 
 bool toolbox_inject_immediate(pid_t expected_pid = 0,
-                              uint32_t watch_gen = 0) {
+                              uint32_t watch_gen = 0,
+                              bool quiet = false,
+                              int ready_timeout_ms = 45 * 1000) {
   const pid_t observed_pid = expected_pid > 1 ? expected_pid : toolbox_live_pid();
   LOG_DEBUG("rest: cmd_enable_toolbox shellui_pid=%d",
             static_cast<int>(observed_pid));
   if (toolbox_already_ready(observed_pid)) {
     toolbox_remember_pid(observed_pid);
     toolbox_notify_outcome({onion::ToolboxInjectionResult::AlreadyReady,
-                            observed_pid});
+                            observed_pid}, quiet);
     return true;
   }
 
@@ -257,7 +328,7 @@ bool toolbox_inject_immediate(pid_t expected_pid = 0,
         std::free(shellui_elf);
         return ok;
       },
-      /*timeout_ms=*/45 * 1000, /*poll_ms=*/250, expected_pid,
+      ready_timeout_ms, /*poll_ms=*/250, expected_pid,
       [expected_pid, watch_gen]() noexcept {
         if (g_stack_shutting_down.load(std::memory_order_acquire))
           return true;
@@ -276,13 +347,14 @@ bool toolbox_inject_immediate(pid_t expected_pid = 0,
               watch_gen, static_cast<int>(outcome.pid));
     return outcome.ready();
   }
-  toolbox_notify_outcome(outcome);
+  toolbox_notify_outcome(outcome, quiet);
   return outcome.ready();
 }
 
 bool toolbox_inject_recovered(pid_t exec_pid, pid_t previous_pid, uint32_t gen,
                               bool is_rest_resume,
-                              bool &resume_delay_applied) {
+                              bool &resume_delay_applied,
+                              bool announce = true) {
   LOG_DEBUG("rest: SysCore EXEC shellui pid=%d previous=%d gen=%u is_rest=%d",
             static_cast<int>(exec_pid), static_cast<int>(previous_pid), gen,
             is_rest_resume ? 1 : 0);
@@ -307,8 +379,13 @@ bool toolbox_inject_recovered(pid_t exec_pid, pid_t previous_pid, uint32_t gen,
               static_cast<int>(exec_pid));
     return false;
   }
+  if (is_rest_resume && !toolbox_wait_steppable(exec_pid, gen)) {
+    LOG_DEBUG("rest: steppable wait ended before inject pid=%d",
+              static_cast<int>(exec_pid));
+    return false;
+  }
   if (is_rest_resume) {
-    if (replacement) {
+    if (replacement && announce) {
       onion_notify(true, "notify.rest.reactivating");
     }
   } else if (replacement) {
@@ -316,7 +393,9 @@ bool toolbox_inject_recovered(pid_t exec_pid, pid_t previous_pid, uint32_t gen,
              "re-activating toolbox without rest delay",
              static_cast<int>(previous_pid), static_cast<int>(exec_pid));
   }
-  const bool ok = toolbox_inject_immediate(exec_pid, gen);
+  const bool ok = toolbox_inject_immediate(exec_pid, gen,
+                                           /*quiet=*/true,
+                                           kRestInjectAttemptTimeoutMs);
   if (ok && is_rest_resume) {
     g_toolbox_resume_tracker.complete_rest_resume_injection();
   }
@@ -325,39 +404,170 @@ bool toolbox_inject_recovered(pid_t exec_pid, pid_t previous_pid, uint32_t gen,
 
 void run_recovery_job(const RestInjectJob &job) {
   bool resume_delay_applied = false;
-  for (int attempt = 0; attempt < kRestRetryMax; ++attempt) {
+  const uint64_t deadline_ms = inject_monotonic_ms() + kRestRecoveryWindowMs;
+  pid_t failed_pid = 0;
+  uint64_t failed_at_ms = 0;
+  pid_t streak_pid = 0;
+  int streak = 0;
+  uint64_t streak_started_ms = 0;
+  pid_t restarted_pid = 0;
+  bool announced = false;
+  int attempts = 0;
+
+  for (;;) {
     if (rest_job_cancelled(job.gen)) {
-      LOG_DEBUG("rest: inject retry superseded gen=%u", job.gen);
+      LOG_DEBUG("rest: recovery job superseded gen=%u (attempts=%d)", job.gen,
+                attempts);
       return;
     }
-    pid_t target = job.exec_pid;
+
+    const uint64_t now_ms = inject_monotonic_ms();
+    pid_t target = toolbox_live_pid();
+    if (target <= 1 && job.exec_pid > 1 && isProcessAlive(job.exec_pid)) {
+      target = job.exec_pid;
+    }
+
     if (target <= 1) {
-      for (int resolve_try = 0; resolve_try < 30 && target <= 1;
-           ++resolve_try) {
-        if (rest_job_cancelled(job.gen))
-          return;
-        target = toolbox_live_pid();
-        if (target <= 1 && !rest_wait_ms(job.gen, 1000)) {
+      if (now_ms >= deadline_ms) {
+        break;
+      }
+      if (!rest_wait_ms(job.gen, kRestRecoverySweepMs)) {
+        return;
+      }
+      continue;
+    }
+
+    /* get_shellui_pid() can still return a zombie/exiting ShellUI for a short
+     * while.  Do not spend a cooldown or another ptrace attempt on it; poll
+     * until the replacement PID shows up. */
+    if (target == failed_pid && !isProcessAlive(target)) {
+      if (now_ms >= deadline_ms) {
+        break;
+      }
+      if (!rest_wait_ms(job.gen, kRestRecoverySweepMs)) {
+        return;
+      }
+      continue;
+    }
+
+    if (toolbox_already_ready(target)) {
+      toolbox_remember_pid(target);
+      g_toolbox_resume_tracker.complete_rest_resume_injection();
+      LOG_INFO("rest: toolbox online after recovery gen=%u pid=%d attempts=%d",
+               job.gen, static_cast<int>(target), attempts);
+      return;
+    }
+
+    if (target != streak_pid) {
+      streak_pid = target;
+      streak = 0;
+      streak_started_ms = now_ms;
+    }
+
+    /* Never hammer a PID whose injection just failed: a replacement ShellUI
+     * (new PID) is attempted at once, the same still-live PID only after a
+     * short cooldown so a dying instance can finish exiting or respawning. */
+    if (target == failed_pid) {
+      const uint64_t cooldown =
+          (target == restarted_pid) ? kRestWedgeRespawnCooldownMs
+                                    : kRestSamePidRetryMs;
+      if (now_ms < failed_at_ms + cooldown) {
+        const uint64_t retry_at = failed_at_ms + cooldown;
+        if (retry_at >= deadline_ms) {
+          break;
+        }
+        uint64_t wait_ms = retry_at - now_ms;
+        if (wait_ms > kRestRecoverySweepMs) {
+          wait_ms = kRestRecoverySweepMs;
+        }
+        if (!rest_wait_ms(job.gen, static_cast<uint32_t>(wait_ms))) {
           return;
         }
+        continue;
       }
     }
-    if (target > 1 &&
-        toolbox_inject_recovered(target, job.previous_pid, job.gen,
-                                 job.is_rest_resume, resume_delay_applied)) {
+
+    /* A still-live ShellUI that has failed many remote-syscall attempts over
+     * several seconds is wedged after resume.  Let the system respawn it once;
+     * a freshly exec'd ShellUI accepts the toolbox reliably (same path as the
+     * normal ShellUI recovery after a crash). */
+    if (target != restarted_pid && streak >= kRestWedgeFailures &&
+        now_ms >= streak_started_ms + kRestWedgeAgeMs) {
+      LOG_WARN("rest: SceShellUI pid=%d wedged after %d failures in %llu ms; "
+               "restarting it",
+               static_cast<int>(target), streak,
+               static_cast<unsigned long long>(now_ms - streak_started_ms));
+      restarted_pid = target;
+      failed_pid = target;
+      failed_at_ms = now_ms;
+      streak = 0;
+      streak_started_ms = now_ms;
+      force_kill_proc(static_cast<int>(target));
+      if (!rest_wait_ms(job.gen, 300)) {
+        return;
+      }
+      continue;
+    }
+
+    if (attempts >= kRestRecoveryMaxAttempts || now_ms >= deadline_ms) {
+      break;
+    }
+
+    /* Publish the PID currently being attempted so a racing NOTE_EXEC for
+     * this same replacement ShellUI dedups in start_shellui_recovery()
+     * instead of superseding an injection that is already in flight. */
+    {
+      std::lock_guard<std::mutex> worker_lock(g_rest_worker_mutex);
+      if (g_rest_gen.load(std::memory_order_acquire) != job.gen) {
+        continue;
+      }
+      g_active_rest_job_pid = target;
+    }
+
+    ++attempts;
+    ++streak;
+    LOG_DEBUG("rest: toolbox recovery attempt=%d/%d target_pid=%d gen=%u "
+              "is_rest=%d streak=%d",
+              attempts, kRestRecoveryMaxAttempts, static_cast<int>(target),
+              job.gen, job.is_rest_resume ? 1 : 0, streak);
+
+    const bool announce_now = !announced;
+    if (toolbox_inject_recovered(target, job.previous_pid, job.gen,
+                                 job.is_rest_resume, resume_delay_applied,
+                                 announce_now)) {
+      announced = true;
       toolbox_remember_pid(target);
       return;
     }
-    if (attempt + 1 < kRestRetryMax) {
-      LOG_DEBUG("rest: inject retry=%d/%d target=%d", attempt + 1,
-                kRestRetryMax - 1, static_cast<int>(target));
-      if (!rest_wait_ms(job.gen, kRestRetryDelayUs[attempt] / 1000))
-        return;
+    announced = true;
+
+    if (rest_job_cancelled(job.gen)) {
+      LOG_DEBUG("rest: recovery attempt superseded gen=%u pid=%d", job.gen,
+                static_cast<int>(target));
+      return;
+    }
+
+    failed_pid = target;
+    failed_at_ms = inject_monotonic_ms();
+    LOG_DEBUG("rest: toolbox inject failed pid=%d gen=%u attempt=%d/%d "
+              "streak=%d; retrying",
+              static_cast<int>(target), job.gen, attempts,
+              kRestRecoveryMaxAttempts, streak);
+
+    if (attempts >= kRestRecoveryMaxAttempts || failed_at_ms >= deadline_ms) {
+      break;
+    }
+    if (!rest_wait_ms(job.gen, kRestFailureSettleMs)) {
+      return;
     }
   }
-  LOG_WARN("rest: toolbox recovery exhausted gen=%u requested_pid=%d is_rest=%d",
+
+  LOG_WARN("rest: toolbox recovery exhausted gen=%u requested_pid=%d "
+           "is_rest=%d attempts=%d last_pid=%d",
            job.gen, static_cast<int>(job.exec_pid),
-           job.is_rest_resume ? 1 : 0);
+           job.is_rest_resume ? 1 : 0, attempts,
+           static_cast<int>(failed_pid));
+  onion_notify(true, "notify.toolbox.inject_failed");
 }
 
 void *toolbox_rest_worker(void *) {

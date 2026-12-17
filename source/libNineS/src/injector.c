@@ -1,6 +1,7 @@
 #include <onion/log.h>
 #include <errno.h>
 #include <unistd.h>
+#include <sys/syscall.h>
 
 #include "../include/injector.h"
 #include "ps5/klog.h"
@@ -81,6 +82,46 @@ void init_remote_function_pointers(pid_t pid)
 }
 
 
+/*
+ * Cheap readiness probe for a freshly respawned SceShellUI.
+ *
+ * After Rest Mode wake the new ShellUI accepts PT_ATTACH immediately, but
+ * PT_STEP on the hijacked syscall stub fails with EINVAL until it is fully
+ * awake (observed ~2.5 s after the resume delay elapsed).  Running a full
+ * ELF injection to discover that re-reads and re-validates the 2.6 MB
+ * toolbox every attempt and produces a burst of errors.  Probe with a single
+ * harmless remote getpid syscall — which exercises the identical attach /
+ * setregs / single-step / restore path — and only invoke inject_elf once the
+ * target is actually steppable.
+ */
+bool inject_probe(pid_t pid)
+{
+    bool ok = false;
+    int ptrace_auth_acquired = 0;
+
+    if (pid <= 1)
+        return false;
+    if (!onion_ptrace_auth_acquire())
+        return false;
+    ptrace_auth_acquired = 1;
+
+    pt_clear_delivery_signal();
+    if (pt_attach(pid) == 0) {
+        long r = pt_syscall(pid, SYS_getpid, 0, 0, 0, 0, 0, 0);
+        if (r > 0)
+            ok = true;
+        int delivery_signal = pt_take_delivery_signal();
+        if (pt_detach(pid, delivery_signal) != 0) {
+            LOG_DEBUG("[-] probe detach failed pid=%d errno=%d", pid, errno);
+            ok = false;
+        }
+    }
+
+    if (ptrace_auth_acquired)
+        onion_ptrace_auth_release();
+    return ok;
+}
+
 int inject_elf(pid_t pid, void* elf)
 {
     int status = true;
@@ -104,6 +145,7 @@ int inject_elf(pid_t pid, void* elf)
         goto exit;
     }
     ptrace_auth_acquired = 1;
+    pt_clear_delivery_signal();
 
     if (pt_attach(pid) < 0)
     {
@@ -203,13 +245,18 @@ int inject_elf(pid_t pid, void* elf)
     }
 
 detach:
-    if (pt_detach(pid, 0) == 0)
     {
-        attached = false;
-    }
-    else
-    {
-        LOG_ERROR("[-] pt_detach failed pid=%d errno=%d", pid, errno);
+        /* If a pending signal interrupted the remote call, hand it back on
+         * detach instead of resuming the target with a lost/consumed signal. */
+        int delivery_signal = pt_take_delivery_signal();
+        if (pt_detach(pid, delivery_signal) == 0)
+        {
+            attached = false;
+        }
+        else
+        {
+            LOG_ERROR("[-] pt_detach failed pid=%d errno=%d", pid, errno);
+        }
     }
 
     LOG_DEBUG("[+] ELF injection finished! [+]");

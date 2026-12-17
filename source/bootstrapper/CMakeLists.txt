@@ -4,7 +4,7 @@ set(_icon_source_dir "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons")
 set(_icon_output_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/assets")
 file(GLOB _icon_svg_files CONFIGURE_DEPENDS "${_icon_source_dir}/icon_xml_*.svg")
 
-find_program(RSVG_CONVERT_EXECUTABLE NAMES rsvg-convert)
+find_program(RSVG_CONVERT_EXECUTABLE NAMES rsvg-convert rsvg-convert.cmd)
 if(NOT RSVG_CONVERT_EXECUTABLE)
   find_program(IMAGEMAGICK_EXECUTABLE NAMES magick convert)
 endif()
@@ -110,12 +110,16 @@ set_source_files_properties(
   PROPERTIES OBJECT_DEPENDS
     "${_onion_daemon_elf};${_onion_util_elf};${_onion_elfldr_elf};${_onion_shellui_elf};${CMAKE_CURRENT_SOURCE_DIR}/assets/onionhen_sicon.png;${_generated_icon_files}"
 )
-target_compile_definitions(bootstrapper PRIVATE
-  ONIONHEN_DAEMON_ELF="${_onion_daemon_elf}"
-  ONIONHEN_UTIL_ELF="${_onion_util_elf}"
-  ONIONHEN_ELFLDR_ELF="${_onion_elfldr_elf}"
-  ONIONHEN_SHELLUI_ELF="${_onion_shellui_elf}"
-  ONIONHEN_ICON_ASSET_DIR="${_icon_output_dir}"
+# Windows build: quoted -D values get mangled by cmd/batch compiler wrappers,
+# so emit them into a generated header that is force-included instead.
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/onion_paths.h"
+  "#define ONIONHEN_DAEMON_ELF \"${_onion_daemon_elf}\"\n"
+  "#define ONIONHEN_UTIL_ELF \"${_onion_util_elf}\"\n"
+  "#define ONIONHEN_ELFLDR_ELF \"${_onion_elfldr_elf}\"\n"
+  "#define ONIONHEN_SHELLUI_ELF \"${_onion_shellui_elf}\"\n"
+  "#define ONIONHEN_ICON_ASSET_DIR \"${_icon_output_dir}\"\n")
+target_compile_options(bootstrapper PRIVATE
+  -include "${CMAKE_CURRENT_BINARY_DIR}/onion_paths.h"
 )
 target_include_directories(bootstrapper PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"

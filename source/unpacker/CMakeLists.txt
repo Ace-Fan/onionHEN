@@ -36,10 +36,12 @@ target_include_directories(OnionHEN PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
   "${_lzma_root}"
 )
-target_compile_definitions(OnionHEN PRIVATE
-  ONIONHEN_BOOTSTRAPPER_LZMA="${ONIONHEN_OUT_BIN}/bootstrapper.elf.lzma"
-  ONIONHEN_BOOTSTRAPPER_SIZE="${ONIONHEN_OUT_BIN}/bootstrapper.elf.lzma.size"
-  ONIONHEN_BOOTSTRAPPER_SHA1="${ONIONHEN_OUT_BIN}/bootstrapper.elf.sha1"
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/onion_paths.h"
+  "#define ONIONHEN_BOOTSTRAPPER_LZMA \"${ONIONHEN_OUT_BIN}/bootstrapper.elf.lzma\"\n"
+  "#define ONIONHEN_BOOTSTRAPPER_SIZE \"${ONIONHEN_OUT_BIN}/bootstrapper.elf.lzma.size\"\n"
+  "#define ONIONHEN_BOOTSTRAPPER_SHA1 \"${ONIONHEN_OUT_BIN}/bootstrapper.elf.sha1\"\n")
+target_compile_options(OnionHEN PRIVATE
+  -include "${CMAKE_CURRENT_BINARY_DIR}/onion_paths.h"
 )
 target_link_libraries(OnionHEN PRIVATE
   onion_platform

@@ -30,10 +30,15 @@ if(NOT EXISTS "${ONION_CURL_ROOT}/include/curl/curl.h" OR
 endif()
 
 # CBC for MC4 / ShnExt AES; CA bundle embedded via .incbin.
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/onion_curl_ca_bundle.h"
+  "#define ONION_CURL_CA_BUNDLE \"${ONION_CURL_CA_BUNDLE}\"\n")
 target_compile_definitions(util PRIVATE
   CBC=1
   CURL_STATICLIB
-  ONION_CURL_CA_BUNDLE="${ONION_CURL_CA_BUNDLE}"
+)
+# Windows build: quoted -D values get mangled by cmd/batch compiler wrappers.
+target_compile_options(util PRIVATE
+  -include "${CMAKE_CURRENT_BINARY_DIR}/onion_curl_ca_bundle.h"
 )
 set_source_files_properties(
   "${CMAKE_CURRENT_SOURCE_DIR}/source/cheats/sync/http_transport_ps5.cpp"

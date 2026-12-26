@@ -683,8 +683,19 @@ elfldr_spawn(int stdio, char* const argv[], uint8_t* elf, size_t payload_size) {
   free(stack);
   close(kq);
 
-  if(pt_syscall(pid, 599)) {
-    LOG_PT_PERROR(pid, "sys_dynlib_process_needed_and_relocate");
+  /*
+   * Firmware 14.x moved the "just before main()" instruction in the eboot
+   * startup code from +58 to +63. Follow the upstream sequence: break once
+   * right after libkernel returns from sys_dynlib_process_needed_and_relocate
+   * (libkernel_entry + 15), then just before main() is invoked.
+   */
+  if(!(brkpoint=kernel_dynlib_entry_addr(pid, 1))) {
+    LOG_PUTS("kernel_dynlib_entry_addr(libkernel) failed");
+    pt_detach(pid, SIGKILL);
+    return -1;
+  }
+  if(pt_breakat(pid, brkpoint + 15)) {
+    LOG_PERROR("pt_breakat(libkernel)");
     pt_detach(pid, SIGKILL);
     return -1;
   }
@@ -696,38 +707,10 @@ elfldr_spawn(int stdio, char* const argv[], uint8_t* elf, size_t payload_size) {
     pt_detach(pid, SIGKILL);
     return -1;
   }
-  brkpoint += 58;
+  brkpoint += (kernel_get_fw_version() >= 0x14000000) ? 63 : 58;
 
-  if(kernel_mprotect(pid, brkpoint, PAGE_SIZE,
-                     PROT_READ | PROT_WRITE | PROT_EXEC)) {
-    LOG_PUTS("kernel_mprotect failed");
-    pt_detach(pid, SIGKILL);
-    return -1;
-  }
-
-  if(pt_copyout(pid, brkpoint, &orginstr, sizeof(orginstr))) {
-    LOG_PERROR("pt_copyout");
-    pt_detach(pid, SIGKILL);
-    return -1;
-  }
-  if(pt_copyin(pid, &int3instr, brkpoint, sizeof(int3instr))) {
-    LOG_PERROR("pt_copyin");
-    pt_detach(pid, SIGKILL);
-    return -1;
-  }
-
-  if(pt_continue(pid, SIGCONT)) {
-    LOG_PERROR("pt_continue");
-    pt_detach(pid, SIGKILL);
-    return -1;
-  }
-  if(waitpid(pid, 0, 0) == -1) {
-    LOG_PERROR("waitpid");
-    pt_detach(pid, SIGKILL);
-    return -1;
-  }
-  if(pt_copyin(pid, &orginstr, brkpoint, sizeof(orginstr))) {
-    LOG_PERROR("pt_copyin");
+  if(pt_breakat(pid, brkpoint)) {
+    LOG_PERROR("pt_breakat(eboot)");
     pt_detach(pid, SIGKILL);
     return -1;
   }

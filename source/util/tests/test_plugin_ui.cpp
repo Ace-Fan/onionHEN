@@ -449,7 +449,7 @@ int test_bridge_protocol_and_actions(void) {
 /*
  * Firmware outside every validated profile must fail closed: rendering against
  * a profile whose node shapes were never checked is worse than a blank page.
- * This used to probe 13.00, which is now covered — probe 14.x instead, and see
+ * This used to probe 13.00, which is now covered — probe 15.x instead, and see
  * test_firmware_13x_supported for the other half of the boundary.
  */
 int test_unknown_firmware_fails_closed(void) {
@@ -458,7 +458,7 @@ int test_unknown_firmware_fails_closed(void) {
       static_cast<int>(onion::plugin_ui::Status::Ok),
       static_cast<int>(onion::plugin_ui::decode_document(make_document(), document)));
   const auto profile =
-      onion::shellui::dynamic_ui::FirmwareProfile::for_system_version(0x14000000);
+      onion::shellui::dynamic_ui::FirmwareProfile::for_system_version(0x15000000);
   const auto rendered =
       onion::shellui::dynamic_ui::render_page(document, "main", profile);
   TEST_ASSERT_EQ_INT(
@@ -468,9 +468,9 @@ int test_unknown_firmware_fails_closed(void) {
 }
 
 /*
- * Every 13.x point release must render. The gate ended at 0x12ffffff, so
- * 13.00-13.60 fell through to the default profile and plugin pages came up
- * blank; the upper bound is 0x13ffffff now.
+ * Every 13.x/14.x point release must render. The gate ended at 0x12ffffff,
+ * then 0x13ffffff, and now 0x14ffffff so 14.42 does not fall through to the
+ * default profile (plugin pages would come up blank).
  */
 int test_firmware_13x_supported(void) {
   onion::plugin_ui::Document document;
@@ -479,7 +479,8 @@ int test_firmware_13x_supported(void) {
       static_cast<int>(onion::plugin_ui::decode_document(make_document(), document)));
 
   const uint32_t versions[] = {0x13000000u, 0x13200000u, 0x13400000u,
-                               0x13420000u, 0x13600000u, 0x13ffffffu};
+                               0x13420000u, 0x13600000u, 0x13ffffffu,
+                               0x14400000u, 0x14420000u, 0x14ffffffu};
   for (uint32_t version : versions) {
     const auto profile =
         onion::shellui::dynamic_ui::FirmwareProfile::for_system_version(version);

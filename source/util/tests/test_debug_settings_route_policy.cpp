@@ -314,6 +314,16 @@ static int test_1340_uses_old_route(void) {
   return 0;
 }
 
+static int test_1442_uses_old_route(void) {
+  const DebugSettingsRoutePolicy policy =
+      DebugSettingsRoutePolicy::for_system_version(0x14420000);
+
+  TEST_ASSERT_TRUE(policy.uses_old_route());
+  TEST_ASSERT_STREQ("pssettings:play?function=debug_settings_old",
+                    policy.toolbox_uri(UriKind::Simple));
+  return 0;
+}
+
 static int test_1342_uses_old_route(void) {
   const DebugSettingsRoutePolicy policy =
       DebugSettingsRoutePolicy::for_system_version(0x13420000);
@@ -506,6 +516,15 @@ static int test_settings_bundle_accepts_known_1220_hash(void) {
   return 0;
 }
 
+static int test_settings_bundle_accepts_known_1442_hash(void) {
+  static const uint8_t hash[] = {
+      0xc3, 0xc3, 0x16, 0xd8, 0xb6, 0x7d, 0xfb, 0xc8, 0x0c, 0x7d,
+      0xbb, 0x96, 0x5f, 0xa8, 0x49, 0x2f, 0xdc, 0x39, 0xd8, 0x8c};
+  TEST_ASSERT_TRUE(onion::debug_settings_route::settings_bundle_is_supported(
+      0x4ec394, hash));
+  return 0;
+}
+
 static int test_settings_bundle_accepts_known_1360_hash(void) {
   static const uint8_t hash[] = {
       0xa4, 0x00, 0xa5, 0xca, 0x93, 0x2e, 0xfc, 0x80, 0xcb, 0x65,
@@ -678,6 +697,7 @@ extern "C" int test_debug_settings_route_policy_suite(void) {
   fails += onion_test_run("debug_route.1360_old", test_1360_uses_old_route);
   fails += onion_test_run("debug_route.1320_old", test_1320_uses_old_route);
   fails += onion_test_run("debug_route.1340_old", test_1340_uses_old_route);
+  fails += onion_test_run("debug_route.1442_old", test_1442_uses_old_route);
   fails += onion_test_run("debug_route.1342_old", test_1342_uses_old_route);
   fails += onion_test_run("debug_route.1300_old", test_1300_uses_old_route);
   fails += onion_test_run("debug_route.standard_no_rewrite",
@@ -716,6 +736,8 @@ extern "C" int test_debug_settings_route_policy_suite(void) {
                           test_settings_bundle_accepts_known_1270_hash);
   fails += onion_test_run("debug_route.bundle_1220",
                           test_settings_bundle_accepts_known_1220_hash);
+  fails += onion_test_run("debug_route.bundle_1442",
+                          test_settings_bundle_accepts_known_1442_hash);
   fails += onion_test_run("debug_route.bundle_1360",
                           test_settings_bundle_accepts_known_1360_hash);
   fails += onion_test_run("debug_route.bundle_1342",

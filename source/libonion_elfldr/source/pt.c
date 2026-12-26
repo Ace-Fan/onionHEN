@@ -198,6 +198,37 @@ pt_continue(pid_t pid, int sig) {
 
 
 int
+pt_breakat(pid_t pid, intptr_t brkpoint) {
+  uint8_t int3instr = 0xcc;
+  uint8_t orginstr;
+
+  if(kernel_mprotect(pid, brkpoint, PAGE_SIZE,
+                     PROT_READ | PROT_WRITE | PROT_EXEC)) {
+    return -1;
+  }
+
+  if(pt_copyout(pid, brkpoint, &orginstr, sizeof(orginstr))) {
+    return -1;
+  }
+  if(pt_copyin(pid, &int3instr, brkpoint, sizeof(int3instr))) {
+    return -1;
+  }
+
+  if(pt_continue(pid, SIGCONT)) {
+    return -1;
+  }
+  if(waitpid(pid, 0, 0) == -1) {
+    return -1;
+  }
+  if(pt_copyin(pid, &orginstr, brkpoint, sizeof(orginstr))) {
+    return -1;
+  }
+
+  return 0;
+}
+
+
+int
 pt_getint(pid_t pid, intptr_t addr) {
   return sys_ptrace(PT_READ_D, pid, (caddr_t)addr, 0);
 }

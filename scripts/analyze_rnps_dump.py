@@ -92,6 +92,12 @@ KNOWN_HOMEUI_PROFILES = [
         "file_length": 0x1B6594,
         "source_hash": "f73c3e0102be92a4558baa510bd00c17f6fe5f96",
     },
+    {
+        "name": "14.42 NPXS40002 HomeUI",
+        "hbc_version": 89,
+        "file_length": 0x1B69D0,
+        "source_hash": "d35f7bee501b64dd8f847fbd13d9a725a360af50",
+    },
 ]
 
 
@@ -416,6 +422,12 @@ KNOWN_SETTINGS_PROFILES = [
         "route": "old",
         "file_length": 0x4EBC8C,
         "source_hash": "a400a5ca932efc80cb6512610903100fa03a8717",
+    },
+    {
+        "name": "14.42 NPXS40008 Settings",
+        "route": "old",
+        "file_length": 0x4EC394,
+        "source_hash": "c3c316d8b67dfbc80c7dbb965fa8492fdc39d88c",
     },
 ]
 

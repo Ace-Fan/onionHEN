@@ -28,6 +28,7 @@ int pt_attach(pid_t pid);
 int pt_detach(pid_t pid, int sig);
 int pt_step(pid_t pid);
 int pt_continue(pid_t pid, int sig);
+int pt_breakat(pid_t pid, intptr_t brkpoint);
 void pt_clear_delivery_signal(void);
 int pt_take_delivery_signal(void);
 

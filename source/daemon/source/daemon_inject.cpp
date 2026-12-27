@@ -115,7 +115,7 @@ constexpr int kSprxPollMax = 60;
  *   - a PID whose injection just failed gets a cooldown before being retried,
  *   - a missing ShellUI (respawn in progress) is polled until the window ends.
  */
-constexpr uint64_t kRestRecoveryWindowMs = 60 * 1000;
+constexpr uint64_t kRestRecoveryWindowMs = 180 * 1000;
 constexpr uint32_t kRestRecoverySweepMs = 250;
 constexpr uint32_t kRestSamePidRetryMs = 250;
 constexpr uint32_t kRestFailureSettleMs = 100;
@@ -127,6 +127,15 @@ constexpr int kRestInjectAttemptTimeoutMs = 15 * 1000;
 constexpr int kRestWedgeFailures = 20;
 constexpr uint64_t kRestWedgeAgeMs = 8 * 1000;
 constexpr uint32_t kRestWedgeRespawnCooldownMs = 2000;
+/*
+ * kstuff applies its ShellUI patch as soon as libSceNpTrophy is mapped, i.e.
+ * right after the gate above.  Attaching and single-stepping a fresh ShellUI
+ * in that exact window races the kernel-side patcher on the same text pages
+ * and shows up as transient pt_mmap failures at boot.  Let the patch settle
+ * before the probe/full injection on non-rest launches.
+ */
+constexpr uint32_t kShellUiExecSettleMs = 1500;
+constexpr uint32_t kShellUiSettleStepMs = 250;
 
 bool toolbox_sprx_loaded(pid_t pid, const char *name) {
   uint32_t handle = static_cast<uint32_t>(-1);
@@ -203,14 +212,34 @@ void toolbox_wait_kstuff() {
     sleep(1);
 }
 
+bool toolbox_wait_exec_settle(pid_t pid, uint32_t gen) {
+  for (uint32_t waited = 0; waited < kShellUiExecSettleMs;
+       waited += kShellUiSettleStepMs) {
+    if (rest_job_cancelled(gen) || !isProcessAlive(pid)) {
+      LOG_DEBUG("rest: exec settle aborted pid=%d waited=%u ms",
+                static_cast<int>(pid), waited);
+      return false;
+    }
+    if (!rest_wait_ms(gen, kShellUiSettleStepMs))
+      return false;
+  }
+  return !rest_job_cancelled(gen) && isProcessAlive(pid);
+}
+
 /*
  * Wait until a freshly respawned SceShellUI accepts ptrace single-stepping.
  * A full injection before that point cannot work (PT_STEP fails with EINVAL
- * on the first hijacked syscall), so probing with a harmless remote getpid
- * avoids loading/verifying the toolbox ELF seven times and keeps the log and
- * notifications clean.  The probe is repeated every 150 ms up to 20 s; a dead
- * or replaced ShellUI ends the wait early with false so the recovery loop
- * re-resolves the live PID.
+ * on the first hijacked syscall, surfacing as pt_mmap error_code=0xffffffff),
+ * so probing with a harmless remote getpid avoids loading/verifying the
+ * toolbox ELF seven times and keeps the log and notifications clean.
+ *
+ * A ShellUI woken from Rest Mode can need ~50 s before the first remote
+ * syscall succeeds (observed on 14.42: probe fails for 132 tries / 20 s, then
+ * works on the third round).  When the probe window ends the round reports
+ * false so the recovery loop simply opens another round; it must NOT fall
+ * back to a full injection, which failed 100% of the time a probe was still
+ * failing.  A dead or replaced ShellUI ends the wait early with false so the
+ * loop re-resolves the live PID.
  */
 bool toolbox_wait_steppable(pid_t pid, uint32_t gen) {
   constexpr uint64_t kProbeWindowMs = 20 * 1000;
@@ -234,11 +263,11 @@ bool toolbox_wait_steppable(pid_t pid, uint32_t gen) {
     ++probes;
     const uint64_t elapsed = inject_monotonic_ms() - start_ms;
     if (elapsed >= kProbeWindowMs) {
-      LOG_WARN("rest: ShellUI pid=%d not steppable after %d probes / %llu ms; "
-               "attempting full injection anyway",
+      LOG_WARN("rest: ShellUI pid=%d still not steppable after %d probes / "
+               "%llu ms; will retry",
                static_cast<int>(pid), probes,
                static_cast<unsigned long long>(elapsed));
-      return true;
+      return false;
     }
     uint32_t wait_ms = kProbeIntervalMs;
     if (kProbeWindowMs - elapsed < wait_ms)
@@ -379,8 +408,13 @@ bool toolbox_inject_recovered(pid_t exec_pid, pid_t previous_pid, uint32_t gen,
               static_cast<int>(exec_pid));
     return false;
   }
-  if (is_rest_resume && !toolbox_wait_steppable(exec_pid, gen)) {
-    LOG_DEBUG("rest: steppable wait ended before inject pid=%d",
+  if (!is_rest_resume && !toolbox_wait_exec_settle(exec_pid, gen)) {
+    LOG_DEBUG("rest: exec settle ended before inject pid=%d",
+              static_cast<int>(exec_pid));
+    return false;
+  }
+  if (!toolbox_wait_steppable(exec_pid, gen)) {
+    LOG_DEBUG("rest: ShellUI pid=%d not steppable yet; retrying in next round",
               static_cast<int>(exec_pid));
     return false;
   }
@@ -490,23 +524,38 @@ void run_recovery_job(const RestInjectJob &job) {
     /* A still-live ShellUI that has failed many remote-syscall attempts over
      * several seconds is wedged after resume.  Let the system respawn it once;
      * a freshly exec'd ShellUI accepts the toolbox reliably (same path as the
-     * normal ShellUI recovery after a crash). */
-    if (target != restarted_pid && streak >= kRestWedgeFailures &&
+     * normal ShellUI recovery after a crash).
+     *
+     * Only a genuine Rest Mode resume may restart ShellUI here: at boot or on
+     * a mid-session restart the instance is simply still initializing, and a
+     * probe that still succeeds proves the target accepts remote syscalls, so
+     * a failed full injection is transient (signal-interrupted pt_mmap) and
+     * must not cost the user their ShellUI. */
+    if (job.is_rest_resume && target != restarted_pid &&
+        streak >= kRestWedgeFailures &&
         now_ms >= streak_started_ms + kRestWedgeAgeMs) {
-      LOG_WARN("rest: SceShellUI pid=%d wedged after %d failures in %llu ms; "
-               "restarting it",
-               static_cast<int>(target), streak,
-               static_cast<unsigned long long>(now_ms - streak_started_ms));
-      restarted_pid = target;
-      failed_pid = target;
-      failed_at_ms = now_ms;
-      streak = 0;
-      streak_started_ms = now_ms;
-      force_kill_proc(static_cast<int>(target));
-      if (!rest_wait_ms(job.gen, 300)) {
-        return;
+      if (inject_probe(target)) {
+        LOG_DEBUG("rest: SceShellUI pid=%d accepts probe after %d failed "
+                  "injections; continuing without restart",
+                  static_cast<int>(target), streak);
+        streak = 0;
+        streak_started_ms = now_ms;
+      } else {
+        LOG_WARN("rest: SceShellUI pid=%d wedged after %d failures in %llu ms; "
+                 "restarting it",
+                 static_cast<int>(target), streak,
+                 static_cast<unsigned long long>(now_ms - streak_started_ms));
+        restarted_pid = target;
+        failed_pid = target;
+        failed_at_ms = now_ms;
+        streak = 0;
+        streak_started_ms = now_ms;
+        force_kill_proc(static_cast<int>(target));
+        if (!rest_wait_ms(job.gen, 300)) {
+          return;
+        }
+        continue;
       }
-      continue;
     }
 
     if (attempts >= kRestRecoveryMaxAttempts || now_ms >= deadline_ms) {
@@ -739,4 +788,11 @@ bool toolbox_poll_resume_recovery(bool is_sleeping, bool is_working,
 
 bool cmd_enable_toolbox() {
   return toolbox_inject_immediate();
+}
+
+void toolbox_ensure_startup() {
+  const pid_t live = toolbox_live_pid();
+  LOG_DEBUG("startup: scheduling toolbox injection shellui_pid=%d",
+            static_cast<int>(live));
+  start_shellui_recovery(live > 1 ? live : 0, /*is_rest_resume=*/false);
 }

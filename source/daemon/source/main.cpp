@@ -258,8 +258,12 @@ int main() {
   LOG_DEBUG("is toolbox only: %s | ver: %x", toolbox_only ? "Yes" : "No",
             sys_ver.version);
 
-  /* Toolbox injection is independent from the optional post-load navigation. */
-  cmd_enable_toolbox();
+  /* Toolbox injection is independent from the optional post-load navigation.
+   * Queue it on the ShellUI recovery worker instead of injecting once right
+   * here: autoload can start the daemon while SceShellUI is still coming up
+   * (or before it exists), and a single early injection then fails with
+   * pt_mmap on the not-yet-steppable instance. */
+  toolbox_ensure_startup();
 
   const onion::Settings boot_settings = g_settings.snapshot();
 

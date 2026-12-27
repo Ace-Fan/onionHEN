@@ -77,6 +77,13 @@ bool app_jailbreak_expects_target(std::string_view title_id) noexcept;
 [[noreturn]] void cmd_shutdown_onion_stack(void);
 
 bool cmd_enable_toolbox();
+/**
+ * Queue the boot-time toolbox injection on the ShellUI recovery worker.
+ * Never injects a ShellUI that is still starting: the worker waits for its
+ * SPRX gate, lets kstuff's ShellUI patch settle, probes steppability and
+ * retries transient failures with a bounded window.
+ */
+void toolbox_ensure_startup();
 /** Schedule injection for an identified SceShellUI EXEC without blocking kevent. */
 void toolbox_on_new_shellui(pid_t pid);
 /** Reconcile the current ShellUI after the WORKING power-state transition. */

@@ -1115,7 +1115,29 @@ std::string cache_dir(const StoreLocale &loc) {
          loc.language;
 }
 
-bool logo_url_from_json(const std::string &json, std::string &url_out) {
+/* Extract the LOGO url of the default "en-US" localizedMedia block, if any.
+ * Returns an empty string when the payload has none. */
+std::string default_en_logo_from_json(const cJSON *root) {
+  const cJSON *lm = cJSON_GetObjectItemCaseSensitive(root, "localizedMedia");
+  const cJSON *md =
+      lm ? cJSON_GetObjectItemCaseSensitive(lm, "metadata") : nullptr;
+  const cJSON *en =
+      md ? cJSON_GetObjectItemCaseSensitive(md, "en-US") : nullptr;
+  const cJSON *images =
+      en ? cJSON_GetObjectItemCaseSensitive(en, "images") : nullptr;
+  const cJSON *img = nullptr;
+  cJSON_ArrayForEach(img, images) {
+    const cJSON *type = cJSON_GetObjectItemCaseSensitive(img, "type");
+    const cJSON *addr = cJSON_GetObjectItemCaseSensitive(img, "url");
+    if (cJSON_IsString(type) && cJSON_IsString(addr) &&
+        std::strcmp(type->valuestring, "LOGO") == 0)
+      return addr->valuestring;
+  }
+  return std::string();
+}
+
+bool logo_url_from_json(const std::string &json, std::string &url_out,
+                        bool prefer_localized) {
   cJSON *root = cJSON_ParseWithLength(json.data(), json.size());
   if (!root)
     return false;
@@ -1125,7 +1147,7 @@ bool logo_url_from_json(const std::string &json, std::string &url_out) {
   const cJSON *images =
       media ? cJSON_GetObjectItemCaseSensitive(media, "images") : nullptr;
   std::string fallback;
-  bool found = false;
+  std::vector<std::string> logos;
   const cJSON *img = nullptr;
   cJSON_ArrayForEach(img, images) {
     const cJSON *type = cJSON_GetObjectItemCaseSensitive(img, "type");
@@ -1136,18 +1158,35 @@ bool logo_url_from_json(const std::string &json, std::string &url_out) {
       continue;
     }
     if (std::strcmp(type->valuestring, "LOGO") == 0) {
-      url_out = addr->valuestring;
-      found = true;
-      break;
-    }
-    /* Store applications (e.g. YouTube) publish APPLICATION_LOGO instead of
-     * the game-style LOGO; keep it as a fallback for concepts without LOGO. */
-    if (fallback.empty() &&
-        std::strcmp(type->valuestring, "APPLICATION_LOGO") == 0) {
+      logos.emplace_back(addr->valuestring);
+    } else if (fallback.empty() &&
+               std::strcmp(type->valuestring, "APPLICATION_LOGO") == 0) {
+      /* Store applications (e.g. YouTube) publish APPLICATION_LOGO instead of
+       * the game-style LOGO; keep it as a fallback for concepts without LOGO. */
       fallback = addr->valuestring;
     }
   }
-  if (!found && !fallback.empty()) {
+  bool found = false;
+  if (!logos.empty()) {
+    url_out = logos.front();
+    found = true;
+    /* Some storefronts (e.g. TW/zh-TW) list the default English wordmark
+     * first and the localized one second.  For a localized (Chinese)
+     * request, skip the en-US localizedMedia logo when another LOGO
+     * candidate exists, otherwise the home screen shows the English
+     * PHANTOM BLADE ZERO wordmark instead of the Chinese calligraphy. */
+    if (prefer_localized && logos.size() > 1) {
+      const std::string en_logo = default_en_logo_from_json(root);
+      if (!en_logo.empty()) {
+        for (const std::string &u : logos) {
+          if (u != en_logo) {
+            url_out = u;
+            break;
+          }
+        }
+      }
+    }
+  } else if (!fallback.empty()) {
     url_out = fallback;
     found = true;
   }
@@ -1221,7 +1260,8 @@ bool lookup_logo_url(long concept_id, const StoreLocale &loc,
       return false;
     }
     if (status == 200) {
-      if (logo_url_from_json(body, found))
+      if (logo_url_from_json(body, found,
+                             loc.language.compare(0, 2, "zh") == 0))
         break;
     } else if (status != 404) {
       /* Unsupported language/country pair or store error: try the next
@@ -1638,6 +1678,7 @@ void *worker_main(void *) {
         do_logo = true;
     }
 
+    bool tick_logo_soon = false;
     if (do_welcome) {
       bool changed = false;
       bool ok = false;
@@ -1654,6 +1695,13 @@ void *worker_main(void *) {
                                 : "notify.welcome_hub.disabled");
         }
         if (changed && do_restart) {
+          /* A system-triggered reset (e.g. after a language change) rebuilds
+           * app.db and wipes logoImageInfo together with the hub visibility.
+           * Re-apply the art logos right away instead of waiting for the next
+           * periodic (5 min) sync, otherwise the old-language wordmark stays
+           * on screen for minutes. */
+          if (s.art_logo_enabled)
+            tick_logo_soon = true;
           /* Give the toolbox/settings reply time to finish before ShellUI dies. */
           usleep(1200 * 1000);
           const int pid = get_shellui_pid();
@@ -1683,6 +1731,9 @@ void *worker_main(void *) {
         onion_notify(true, "notify.welcome_hub.failed");
       }
     }
+
+    if (tick_logo_soon && !do_logo && s.art_logo_enabled)
+      do_logo = true;
 
     if (do_logo) {
       last_logo_sync_ms = monotonic_ms();

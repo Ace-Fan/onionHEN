@@ -866,7 +866,10 @@ bool http_get(const std::string &url, std::string &out, long &status,
 /* ------------------------------------------------------------------ */
 
 std::string orig_dir() { return std::string(kDataDir) + "/artlogo/orig"; }
-std::string cache_dir() { return std::string(kDataDir) + "/artlogo/cache"; }
+/* Cache is keyed by the requested store storefront: logos are localised
+ * (HK returns the Chinese wordmark), so a fresh folder invalidates lookups
+ * that were cached from the earlier US-first store order. */
+std::string cache_dir() { return std::string(kDataDir) + "/artlogo/cache_hk"; }
 
 /* Cached "no logo" misses: current marker and the legacy one (re-resolved). */
 constexpr const char *kNoLogoCache = "none2";
@@ -947,8 +950,11 @@ bool lookup_logo_url(long concept_id, std::string &url_out) {
     }
   }
 
+  /* Hong Kong store first: it serves the Asian (Chinese wordmark) LOGO for
+   * games that localise it.  Other stores stay as a fallback for titles the
+   * HK storefront does not list. */
   static const char *kStores[][2] = {
-      {"US", "en-US"}, {"GB", "en-GB"}, {"JP", "ja-JP"}};
+      {"HK", "zh-HK"}, {"US", "en-US"}, {"GB", "en-GB"}, {"JP", "ja-JP"}};
   std::string found;
   for (const auto &store : kStores) {
     char url[256];
@@ -1060,6 +1066,7 @@ int restore_all_logos() {
         (void)unlink(logo.c_str());
     }
     (void)unlink((orig_dir() + "/" + tid + ".txt").c_str());
+    (void)unlink((orig_dir() + "/" + tid + ".url").c_str());
     ++restored;
     LOG_INFO("home_features: restored logo for %s", tid.c_str());
   }
@@ -1164,18 +1171,29 @@ int apply_logos() {
     if (folder.empty())
       continue;
     const std::string target = folder + "/logo.png";
-    if (r.logo_info.compare(0, target.size(), target) == 0 &&
-        file_exists(target))
-      continue;
-
     const std::string orig_path = orig_dir() + "/" + r.tid + ".txt";
+    const std::string url_path = orig_dir() + "/" + r.tid + ".url";
     const bool ours = file_exists(orig_path);
+    const bool points_to_us =
+        r.logo_info.compare(0, target.size(), target) == 0 &&
+        file_exists(target);
+    if (points_to_us && !ours)
+      continue; /* the page already points at that file: leave it alone */
     if (!ours && !r.logo_info.empty())
       continue; /* the page already has its own logo: leave it alone */
 
     std::string url;
     if (!lookup_logo_url(r.concept_id, url) || url.empty())
       continue;
+
+    /* Already applied from this exact store URL: nothing to refresh.  A
+     * different URL (e.g. storefront switched to HK) re-downloads and bumps
+     * the ts= so the home screen reloads the image. */
+    if (points_to_us) {
+      std::string applied_url;
+      if (read_file(url_path, applied_url, 2048) && trim(applied_url) == url)
+        continue;
+    }
 
     std::string png;
     long status = 0;
@@ -1215,6 +1233,7 @@ int apply_logos() {
       LOG_ERROR("home_features: cannot write %s", target.c_str());
       continue;
     }
+    (void)write_file_atomic(url_path, url.data(), url.size());
     const std::string value =
         target + "?ts=" + std::to_string(static_cast<long long>(time(nullptr)));
     bool updated = false;

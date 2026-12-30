@@ -63,6 +63,7 @@ target_link_libraries(daemon PRIVATE
   NineS
   SceSystemService
   SceNotification
+  SceRegMgr
   SceUserService
   SceNetCtl
   SceNet

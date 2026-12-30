@@ -52,11 +52,17 @@
 #include <ctime>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 extern "C" {
 uintptr_t set_proc_authid(pid_t pid, uintptr_t new_authid);
 int sceNetInit(void);
+int sceSystemServiceParamGetInt(int param_id, int *value);
+int sceRegMgrGetInt(long reg_id, int *value);
+int sceRegMgrGetStr(long reg_id, char *buf, int size);
+int sceUserServiceGetForegroundUser(int *user_id);
+int sceUserServiceGetUserName(int user_id, char *user_name, size_t size);
 }
 
 /* Embedded CA bundle (same pattern as util's http_transport_ps5.cpp). */
@@ -866,10 +872,6 @@ bool http_get(const std::string &url, std::string &out, long &status,
 /* ------------------------------------------------------------------ */
 
 std::string orig_dir() { return std::string(kDataDir) + "/artlogo/orig"; }
-/* Cache is keyed by the requested store storefront: logos are localised
- * (HK returns the Chinese wordmark), so a fresh folder invalidates lookups
- * that were cached from the earlier US-first store order. */
-std::string cache_dir() { return std::string(kDataDir) + "/artlogo/cache_hk"; }
 
 /* Cached "no logo" misses: current marker and the legacy one (re-resolved). */
 constexpr const char *kNoLogoCache = "none2";
@@ -882,6 +884,201 @@ std::string trim(std::string s) {
   while (!s.empty() && (s.front() == ' ' || s.front() == '\t'))
     s.erase(s.begin());
   return s;
+}
+
+/* ---- System storefront / language ---------------------------------- */
+
+/* The console's PSN account country (per-user registry entry
+ * USER_01_16_NP_country_code) decides which PlayStation Store catalogue is
+ * queried, and the system language decides the wordmark language.  Both are
+ * read at sync time so changing the console region or language in Settings
+ * takes effect on the next logo sync without touching config.ini. */
+struct StoreLocale {
+  std::string country;  /* upper-case storefront country, e.g. "CN" */
+  std::string language; /* catalogue language tag, e.g. "zh-CN" */
+};
+
+constexpr long kRegSystemLanguage = 0x2020000L;
+constexpr long kRegUserStride = 65536L;
+constexpr long kRegUserUserId = 125829376L;
+constexpr long kRegUserUserName = 125829632L;
+constexpr long kRegUserNpCountry = 125874190L;
+
+bool read_reg_int(long key, int &value) {
+  int v = 0;
+  if (sceRegMgrGetInt(key, &v) != 0)
+    return false;
+  value = v;
+  return true;
+}
+
+bool read_reg_string(long key, std::string &value) {
+  char buf[256];
+  std::memset(buf, 0, sizeof(buf));
+  if (sceRegMgrGetStr(key, buf, static_cast<int>(sizeof(buf))) != 0)
+    return false;
+  buf[sizeof(buf) - 1] = 0;
+  value = trim(buf);
+  return true;
+}
+
+bool read_system_language_enum(int &lang) {
+  lang = -1;
+  if (sceSystemServiceParamGetInt(1, &lang) == 0 && lang >= 0)
+    return true;
+  lang = -1;
+  return read_reg_int(kRegSystemLanguage, lang) && lang >= 0;
+}
+
+/* PSN account country of the foreground user (falls back to the first user
+ * slot with a country set).  Returns a lower-case two-letter code or "". */
+std::string read_psn_country_code() {
+  int fg_uid = -1;
+  const bool have_fg =
+      sceUserServiceGetForegroundUser(&fg_uid) == 0 && fg_uid >= 0;
+  char fg_name[64];
+  std::memset(fg_name, 0, sizeof(fg_name));
+  if (have_fg)
+    (void)sceUserServiceGetUserName(fg_uid, fg_name, sizeof(fg_name));
+
+  std::string first;
+  for (int slot = 1; slot <= 16; ++slot) {
+    const long base = static_cast<long>(slot - 1) * kRegUserStride;
+    std::string cc;
+    if (!read_reg_string(base + kRegUserNpCountry, cc) || cc.size() != 2)
+      continue;
+    if (!std::isalpha(static_cast<unsigned char>(cc[0])) ||
+        !std::isalpha(static_cast<unsigned char>(cc[1])))
+      continue;
+    if (first.empty())
+      first = cc;
+    if (!have_fg)
+      continue;
+    int slot_uid = -1;
+    if (read_reg_int(base + kRegUserUserId, slot_uid) && slot_uid == fg_uid)
+      return cc;
+    std::string slot_name;
+    if (fg_name[0] &&
+        read_reg_string(base + kRegUserUserName, slot_name) &&
+        slot_name == fg_name)
+      return cc;
+  }
+  return first;
+}
+
+/* SCE_SYSTEM_SERVICE_PARAM_ID_LANG value -> BCP-47 tag accepted by the
+ * catalogue API.  Chinese tags are adjusted to the storefront country. */
+std::string language_tag_for(int lang, const std::string &country) {
+  switch (lang) {
+  case 0:
+    return "ja-JP";
+  case 1:
+    return "en-US";
+  case 2:
+    return "fr-FR";
+  case 3:
+    return "es-ES";
+  case 4:
+    return "de-DE";
+  case 5:
+    return "it-IT";
+  case 6:
+    return "nl-NL";
+  case 7:
+    return "pt-PT";
+  case 8:
+    return "ru-RU";
+  case 9:
+    return "ko-KR";
+  case 10: /* Traditional Chinese */
+    if (country == "TW")
+      return "zh-TW";
+    if (country == "HK" || country == "MO")
+      return "zh-HK";
+    return "zh-Hant";
+  case 11: /* Simplified Chinese */
+    if (country == "CN")
+      return "zh-CN";
+    return "zh-Hans";
+  case 12:
+    return "fi-FI";
+  case 13:
+    return "sv-SE";
+  case 14:
+    return "da-DK";
+  case 15:
+    return "nb-NO";
+  case 16:
+    return "pl-PL";
+  case 17:
+    return "pt-BR";
+  case 18:
+    return "en-GB";
+  case 19:
+    return "tr-TR";
+  case 20:
+    return "es-MX";
+  case 21:
+    return "ar-AE";
+  case 22:
+    return "fr-CA";
+  case 23:
+    return "cs-CZ";
+  case 24:
+    return "hu-HU";
+  case 25:
+    return "el-GR";
+  case 26:
+    return "ro-RO";
+  case 27:
+    return "th-TH";
+  case 28:
+    return "vi-VN";
+  case 29:
+    return "id-ID";
+  default:
+    return "en-US";
+  }
+}
+
+/* Used when no PSN account country is stored yet (no account signed in). */
+std::string default_country_for_language(int lang) {
+  switch (lang) {
+  case 0:
+    return "JP";
+  case 9:
+    return "KR";
+  case 10:
+    return "HK";
+  case 11:
+    return "CN";
+  case 18:
+    return "GB";
+  default:
+    return "US";
+  }
+}
+
+StoreLocale resolve_store_locale() {
+  int lang = -1;
+  (void)read_system_language_enum(lang);
+  std::string country = read_psn_country_code();
+  for (char &c : country)
+    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  if (country.size() != 2)
+    country = default_country_for_language(lang);
+  StoreLocale loc;
+  loc.country = country;
+  loc.language = language_tag_for(lang, country);
+  return loc;
+}
+
+/* Cache is keyed by storefront + language: logos are localised (each
+ * storefront/language can serve a different wordmark), so switching the
+ * console region or language gets a fresh cache namespace. */
+std::string cache_dir(const StoreLocale &loc) {
+  return std::string(kDataDir) + "/artlogo/cache_locale/" + loc.country + "_" +
+         loc.language;
 }
 
 bool logo_url_from_json(const std::string &json, std::string &url_out) {
@@ -925,10 +1122,11 @@ bool logo_url_from_json(const std::string &json, std::string &url_out) {
 }
 
 /* Returns true when the lookup completed (url may be empty = no logo). */
-bool lookup_logo_url(long concept_id, std::string &url_out) {
+bool lookup_logo_url(long concept_id, const StoreLocale &loc,
+                     std::string &url_out) {
   url_out.clear();
-  const std::string cpath =
-      cache_dir() + "/" + std::to_string(concept_id) + ".txt";
+  const std::string cdir = cache_dir(loc);
+  const std::string cpath = cdir + "/" + std::to_string(concept_id) + ".txt";
   if (file_exists(cpath)) {
     std::string cached;
     if (read_file(cpath, cached, 2048)) {
@@ -950,18 +1148,38 @@ bool lookup_logo_url(long concept_id, std::string &url_out) {
     }
   }
 
-  /* Hong Kong store first: it serves the Asian (Chinese wordmark) LOGO for
-   * games that localise it.  Other stores stay as a fallback for titles the
-   * HK storefront does not list. */
-  static const char *kStores[][2] = {
-      {"HK", "zh-HK"}, {"US", "en-US"}, {"GB", "en-GB"}, {"JP", "ja-JP"}};
+  /* Primary query follows the console: PSN account country (storefront) and
+   * system language.  Fallbacks cover titles the local storefront does not
+   * list; Chinese systems try the other Chinese storefronts before the
+   * English/Japanese ones so a localised wordmark is preferred. */
+  std::vector<std::pair<std::string, std::string>> stores;
+  stores.emplace_back(loc.country, loc.language);
+  const bool chinese = loc.language.compare(0, 2, "zh") == 0;
+  static const char *kFallbacks[][2] = {
+      {"US", "en-US"}, {"GB", "en-GB"}, {"JP", "ja-JP"}};
+  if (chinese) {
+    static const char *kChineseFallbacks[][2] = {{"HK", "zh-HK"},
+                                                 {"TW", "zh-TW"}};
+    for (const auto &fb : kChineseFallbacks) {
+      if (loc.country == fb[0] && loc.language == fb[1])
+        continue;
+      stores.emplace_back(fb[0], fb[1]);
+    }
+  }
+  for (const auto &fb : kFallbacks) {
+    if (loc.country == fb[0] && loc.language == fb[1])
+      continue;
+    stores.emplace_back(fb[0], fb[1]);
+  }
+
   std::string found;
-  for (const auto &store : kStores) {
+  bool saw_error = false;
+  for (const auto &store : stores) {
     char url[256];
     std::snprintf(url, sizeof(url),
                   "https://m.np.playstation.com/api/catalog/v2/concepts/%ld"
                   "?country=%s&language=%s&age=99",
-                  concept_id, store[0], store[1]);
+                  concept_id, store.first.c_str(), store.second.c_str());
     std::string body;
     long status = 0;
     if (!http_get(url, body, status, kMaxJsonBytes)) {
@@ -972,15 +1190,22 @@ bool lookup_logo_url(long concept_id, std::string &url_out) {
       if (logo_url_from_json(body, found))
         break;
     } else if (status != 404) {
-      return false;
+      /* Unsupported language/country pair or store error: try the next
+       * candidate, but remember not to cache a miss from this run. */
+      saw_error = true;
+      LOG_DEBUG("home_features: concept %ld %s/%s returned HTTP %ld",
+                concept_id, store.first.c_str(), store.second.c_str(), status);
     }
   }
-  mkdir_p(cache_dir());
+  if (found.empty() && saw_error)
+    return false;
+  mkdir_p(cdir);
   const std::string line = found.empty() ? kNoLogoCache : found;
   (void)write_file_atomic(cpath, line.data(), line.size());
   url_out = found;
   if (found.empty())
-    LOG_INFO("home_features: concept %ld has no store logo", concept_id);
+    LOG_INFO("home_features: concept %ld has no store logo (%s/%s)",
+             concept_id, loc.country.c_str(), loc.language.c_str());
   return true;
 }
 
@@ -1114,11 +1339,11 @@ bool convert_webp_to_png(const std::string &in, std::string &out) {
   return ok;
 }
 
-int apply_logos() {
+int apply_logos(const StoreLocale &loc) {
   if (!dir_exists("/system_data/priv/mms"))
     return 0;
   mkdir_p(orig_dir());
-  mkdir_p(cache_dir());
+  mkdir_p(cache_dir(loc));
   /* Fresh lookups per sync so router/proxy DNS mappings are current. */
   clear_resolve_cache();
 
@@ -1183,7 +1408,7 @@ int apply_logos() {
       continue; /* the page already has its own logo: leave it alone */
 
     std::string url;
-    if (!lookup_logo_url(r.concept_id, url) || url.empty())
+    if (!lookup_logo_url(r.concept_id, loc, url) || url.empty())
       continue;
 
     /* Already applied from this exact store URL: nothing to refresh.  A
@@ -1377,11 +1602,20 @@ void *worker_main(void *) {
 
     if (do_logo) {
       int n = 0;
+      /* The registry/system-service queries used to detect the storefront
+       * need the daemon's own credentials: resolve the locale before
+       * elevating to the full authid required for app.db/user writes. */
+      StoreLocale loc;
+      if (s.art_logo_enabled) {
+        loc = resolve_store_locale();
+        LOG_INFO("home_features: art logo storefront %s/%s",
+                 loc.country.c_str(), loc.language.c_str());
+      }
       ScopedFullAuth logo_auth;
       {
         std::lock_guard<std::mutex> lock(g_db_mu);
         if (s.art_logo_enabled) {
-          n = apply_logos();
+          n = apply_logos(loc);
           LOG_DEBUG("home_features: art logo sync applied %d", n);
         } else {
           n = restore_all_logos();
@@ -1404,7 +1638,7 @@ bool welcome_hub_apply(bool enabled, bool *changed) {
 
 int art_logo_sync(bool enabled) {
   std::lock_guard<std::mutex> lock(g_db_mu);
-  return enabled ? apply_logos() : restore_all_logos();
+  return enabled ? apply_logos(resolve_store_locale()) : restore_all_logos();
 }
 
 bool start() noexcept {

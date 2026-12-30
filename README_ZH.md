@@ -396,6 +396,7 @@ OnionHEN 离不开 PS5 自制软件与逆向工程社区。
 - [kvnhrt](https://github.com/kvnhrt)
 - [Firat17aze](https://github.com/Firat17aze)
 - [Modmycon](https://github.com/Modmycon)
+- **songwufan / Kris** — 14.42 固件支持与主屏幕工具箱功能（欢迎中心、艺术 Logo）
 
 ### 来源
 

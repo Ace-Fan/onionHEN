@@ -440,6 +440,7 @@ OnionHEN exists because of the PS5 homebrew and reverse-engineering community.
 - [kvnhrt](https://github.com/kvnhrt)
 - [Firat17aze](https://github.com/Firat17aze)
 - [Modmycon](https://github.com/Modmycon)
+- **songwufan / Kris** — firmware 14.42 support and the home-screen toolbox features (Welcome Hub, art logo)
 
 ### Based on
 

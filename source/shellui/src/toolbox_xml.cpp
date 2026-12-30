@@ -926,6 +926,12 @@ void append_toolbox_display_group(ps5ui::Group& g) {
       .toggle("id_disp_titleids", toolbox_i18n::tr("disp_tids"),
               toolbox_on("id_disp_titleids"), toolbox_i18n::tr("disp_tids.sub"),
               std::nullopt, kIconTitleId)
+      .toggle("id_welcome_hub", toolbox_i18n::tr("welcome_hub"),
+              toolbox_on("id_welcome_hub"),
+              toolbox_i18n::tr("welcome_hub.sub"), std::nullopt, kIconTitleId)
+      .toggle("id_art_logo", toolbox_i18n::tr("art_logo"),
+              toolbox_on("id_art_logo"), toolbox_i18n::tr("art_logo.sub"),
+              std::nullopt, kIconTitleId)
       .toggle("id_custom_game_opts", toolbox_i18n::tr("game_opts.toggle"),
               toolbox_on("id_custom_game_opts"),
               toolbox_i18n::tr("game_opts.toggle.sub"), std::nullopt,

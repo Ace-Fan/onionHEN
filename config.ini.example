@@ -52,6 +52,13 @@ max_bytes=786432
 # show_title_ids displays app Title IDs on the PS5 home screen.
 # Available values: true, false
 show_title_ids=false
+# welcome_hub shows the Welcome Hub (NPXS40063) on the home screen.
+# Available values: true, false
+welcome_hub=false
+# art_logo downloads each game's art logo from PlayStation Store and
+# shows it on the home screen game page.
+# Available values: true, false
+art_logo=false
 
 [game_menu]
 # show_onionhen_options adds OnionHEN entries to the game options menu.

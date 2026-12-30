@@ -86,6 +86,12 @@ bool cmd_enable_toolbox();
 void toolbox_ensure_startup();
 /** Schedule injection for an identified SceShellUI EXEC without blocking kevent. */
 void toolbox_on_new_shellui(pid_t pid);
+/**
+ * Request toolbox (re)injection for a respawned SceShellUI without clearing an
+ * existing ready marker. Dedups against an already-active recovery job for the
+ * same PID so it is safe alongside the SysCore EXEC event path.
+ */
+void toolbox_on_shellui_respawn(pid_t pid);
 /** Reconcile the current ShellUI after the WORKING power-state transition. */
 void toolbox_on_resume();
 /** Stop and join any in-flight deferred toolbox rest-inject worker. */

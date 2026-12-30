@@ -735,6 +735,33 @@ void toolbox_on_new_shellui(pid_t pid) {
   start_shellui_recovery(pid, is_rest_resume);
 }
 
+void toolbox_on_shellui_respawn(pid_t pid) {
+  if (pid <= 1)
+    return;
+  if (toolbox_already_ready(pid)) {
+    toolbox_remember_pid(pid);
+    LOG_DEBUG("respawn: toolbox already ready pid=%d", static_cast<int>(pid));
+    return;
+  }
+  const DaemonPowerState power = daemon_power_state_get();
+  if (daemon_power_state_is_sleeping(power) ||
+      daemon_power_state_in_standby_cycle()) {
+    toolbox_remember_pid(pid);
+    g_toolbox_resume_tracker.note_deferred();
+    resume_recovery_notify_deferred();
+    LOG_INFO("rest: respawn during standby/transition; defer ShellUI "
+             "injection pid=%d",
+             static_cast<int>(pid));
+    return;
+  }
+  const bool is_rest_resume =
+      g_toolbox_resume_tracker.should_treat_exec_as_rest_resume(
+          /*currently_sleeping=*/false, inject_monotonic_ms());
+  LOG_DEBUG("respawn: scheduling toolbox recovery pid=%d is_rest=%d",
+            static_cast<int>(pid), is_rest_resume ? 1 : 0);
+  start_shellui_recovery(pid, is_rest_resume);
+}
+
 void toolbox_on_resume() {
   const DaemonPowerState power = daemon_power_state_get();
   if (daemon_power_state_is_sleeping(power) ||

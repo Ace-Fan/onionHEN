@@ -819,6 +819,10 @@ void apply_doc_fields(const IniDoc *parser, Settings *out) {
       parse_max_bytes(ini_get(parser, "logging.max_bytes"), out->log_max_bytes);
   out->display_tids = parse_bool(
       ini_get(parser, "home_screen.show_title_ids"), out->display_tids);
+  out->welcome_hub_enabled = parse_bool(
+      ini_get(parser, "home_screen.welcome_hub"), out->welcome_hub_enabled);
+  out->art_logo_enabled = parse_bool(ini_get(parser, "home_screen.art_logo"),
+                                     out->art_logo_enabled);
   out->onionhen_game_opts =
       parse_bool(ini_get(parser, "game_menu.show_onionhen_options"),
                  out->onionhen_game_opts);
@@ -912,6 +916,8 @@ bool is_known_settings_key(std::string_view k) {
       "logging.level",
       "logging.max_bytes",
       "home_screen.show_title_ids",
+      "home_screen.welcome_hub",
+      "home_screen.art_logo",
       "game_menu.show_onionhen_options",
       "display.unlock_hfr_vrr",
       "display.force_120hz",
@@ -1072,6 +1078,13 @@ std::string settings_serialize(const Settings &in) {
   b += "# show_title_ids displays app Title IDs on the PS5 home screen.\n";
   b += "# Available values: true, false\n";
   b += "show_title_ids=" + bool_text(in.display_tids) + "\n";
+  b += "# welcome_hub shows the Welcome Hub (NPXS40063) on the home screen.\n";
+  b += "# Available values: true, false\n";
+  b += "welcome_hub=" + bool_text(in.welcome_hub_enabled) + "\n";
+  b += "# art_logo downloads each game's art logo from PlayStation Store and\n";
+  b += "# shows it on the home screen game page.\n";
+  b += "# Available values: true, false\n";
+  b += "art_logo=" + bool_text(in.art_logo_enabled) + "\n";
   b += "\n";
   b += "[game_menu]\n";
   b += "# show_onionhen_options adds OnionHEN entries to the game options menu.\n";
@@ -1310,6 +1323,10 @@ std::vector<SettingsKeyValue> settings_diff_kv(const Settings &before,
          std::to_string(clamp_log_max_bytes(after.log_max_bytes)));
   if (before.display_tids != after.display_tids)
     push("home_screen.show_title_ids", bool_text(after.display_tids));
+  if (before.welcome_hub_enabled != after.welcome_hub_enabled)
+    push("home_screen.welcome_hub", bool_text(after.welcome_hub_enabled));
+  if (before.art_logo_enabled != after.art_logo_enabled)
+    push("home_screen.art_logo", bool_text(after.art_logo_enabled));
   if (before.onionhen_game_opts != after.onionhen_game_opts)
     push("game_menu.show_onionhen_options", bool_text(after.onionhen_game_opts));
   if (before.unlock_hfr_vrr != after.unlock_hfr_vrr)

@@ -56,6 +56,14 @@ const ExactValueEntry kExactValues[] = {
      +[]() -> std::string { return bool_str(shellui_settings().overlay_ram); }},
     {"id_disp_titleids",
      +[]() -> std::string { return bool_str(shellui_settings().display_tids); }},
+    {"id_welcome_hub",
+     +[]() -> std::string {
+       return bool_str(shellui_settings().welcome_hub_enabled);
+     }},
+    {"id_art_logo",
+     +[]() -> std::string {
+       return bool_str(shellui_settings().art_logo_enabled);
+     }},
     {"id_enable_fan_speed",
      +[]() -> std::string { return bool_str(shellui_settings().enable_fan_speed); }},
     {"id_rest_1",

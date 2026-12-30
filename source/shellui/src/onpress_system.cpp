@@ -80,6 +80,26 @@ static OnPressResult id_boot_thanks(OnPressContext &ctx) {
   return OnPressResult::Handled;
 }
 
+static OnPressResult id_welcome_hub(OnPressContext &ctx) {
+  const bool enabled = value_as_int(ctx);
+  if (enabled == ctx.pending.welcome_hub_enabled) {
+    return OnPressResult::EarlyReturn;
+  }
+  ctx.pending.welcome_hub_enabled = enabled;
+  LOG_INFO("Welcome Hub: %s", enabled ? "enabled" : "disabled");
+  return OnPressResult::Handled;
+}
+
+static OnPressResult id_art_logo(OnPressContext &ctx) {
+  const bool enabled = value_as_int(ctx);
+  if (enabled == ctx.pending.art_logo_enabled) {
+    return OnPressResult::EarlyReturn;
+  }
+  ctx.pending.art_logo_enabled = enabled;
+  LOG_INFO("Art logo: %s", enabled ? "enabled" : "disabled");
+  return OnPressResult::Handled;
+}
+
 static OnPressResult id_debug_jb(OnPressContext &ctx) {
   if (atoi(ctx.value.c_str()) == ctx.pending.debug_app_jb_msg) {
     LOG_WARN("Debug JB already %s",
@@ -301,6 +321,8 @@ static const OnPressExactEntry kExact[] = {
     {"id_log_level", id_log_level},
     {"id_log_max_bytes", id_log_max_bytes},
     {"id_boot_thanks", id_boot_thanks},
+    {"id_welcome_hub", id_welcome_hub},
+    {"id_art_logo", id_art_logo},
     {"id_app_jailbreak_enabled", id_app_jailbreak_enabled},
     {"id_debug_jb", id_debug_jb},
     {"id_custom_game_opts", id_custom_game_opts},

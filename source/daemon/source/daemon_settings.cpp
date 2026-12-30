@@ -7,6 +7,7 @@
 #include "daemon_housekeeping.hpp"
 #include "daemon_ops.hpp"
 #include "force_120hz.hpp"
+#include "home_features.hpp"
 #include "globalconf.hpp"
 #include "ipc.hpp"
 #include <onion/app_jailbreak_policy.hpp>
@@ -66,6 +67,7 @@ void apply_daemon_settings_locked(const onion::Settings &previous,
     app_jailbreak_set_enabled(s.app_jailbreak_enabled);
   }
   (void)onion::daemon::force_120hz::sync_settings(s.unlock_hfr_vrr);
+  onion::daemon::home_features::notify_settings(previous, s, was_loaded);
 
   if (sync_fan_hardware) {
     if (s.enable_fan_speed) {

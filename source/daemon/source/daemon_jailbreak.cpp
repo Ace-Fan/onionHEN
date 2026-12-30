@@ -577,6 +577,11 @@ private:
         LOG_DEBUG("[lifecycle] SysCore EXEC SceShellUI pid=%d",
                   static_cast<int>(pid));
         toolbox_on_new_shellui(pid);
+      } else {
+        LOG_DEBUG("[lifecycle] exec pid=%d name_rc=%d name='%s' app_rc=%d "
+                  "tid='%s' shellui_pid=%d",
+                  static_cast<int>(pid), id.name_rc, id.process_name,
+                  id.app_info_rc, id.tid.c_str(), get_shellui_pid());
       }
       spawn_activity = true;
       if (collector_.consider("exec", pid, &id, &started_pid)) {

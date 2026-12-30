@@ -1,0 +1,1429 @@
+/* Copyright (C) 2026 OnionHEN
+ *
+ * Home screen features driven by Toolbox toggles:
+ *   1. Welcome Hub (NPXS40063): switches the hidden home-screen app visible in
+ *      /system_data/priv/mms/app.db for every user, with keep-visible triggers
+ *      so the console cannot re-hide it. Restarts SceShellUI to refresh.
+ *   2. Art logos: for each installed store game, fetches the official LOGO PNG
+ *      from PlayStation's public catalog (m.np.playstation.com) and image host
+ *      (image.api.playstation.com), writes it to /user/appmeta/<TID>/logo.png
+ *      and points tbl_conceptmetadata.logoImageInfo at it.
+ *
+ * Console DNS (nanoDNS) maps playstation.com to 0.0.0.0, so the HTTP requests
+ * for those two hosts resolve through the upstream DNS servers from
+ * /data/nanodns/nanodns.ini and pin the address with CURLOPT_RESOLVE.
+ */
+
+#include "home_features.hpp"
+#include "daemon_ops.hpp"
+#include "globalconf.hpp"
+
+#include <onion/log.h>
+#include <onion/notify_i18n.h>
+#include <onion/platform.h>
+#include <onion/proc_query.h>
+#include <onion/settings.hpp>
+
+#include <curl/curl.h>
+#include <cJSON.hpp>
+#include <sqlite3.h>
+#include <libpng16/png.h>
+#include <webp/decode.h>
+
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <mutex>
+#include <string>
+#include <vector>
+
+extern "C" {
+uintptr_t set_proc_authid(pid_t pid, uintptr_t new_authid);
+int sceNetInit(void);
+}
+
+/* Embedded CA bundle (same pattern as util's http_transport_ps5.cpp). */
+extern "C" {
+__asm__(
+    ".pushsection .rodata\n"
+    ".balign 1\n"
+    ".global onion_curl_ca_bundle_start\n"
+    "onion_curl_ca_bundle_start:\n"
+    ".incbin \"" ONION_CURL_CA_BUNDLE "\"\n"
+    ".global onion_curl_ca_bundle_end\n"
+    "onion_curl_ca_bundle_end:\n"
+    ".popsection\n");
+extern const unsigned char onion_curl_ca_bundle_start[];
+extern const unsigned char onion_curl_ca_bundle_end[];
+}
+
+namespace onion::daemon::home_features {
+namespace {
+
+constexpr const char *kAppDb = "/system_data/priv/mms/app.db";
+constexpr const char *kDataDir = "/data/OnionHEN/home_features";
+constexpr const char *kWhTitleId = "NPXS40063";
+constexpr uintptr_t kFullAuthId = 0x4800000000010003ULL;
+constexpr size_t kMaxLogoBytes = 8u * 1024u * 1024u;
+constexpr size_t kMaxJsonBytes = 1024u * 1024u;
+constexpr time_t kNoneRetrySeconds = 7 * 24 * 3600;
+
+std::mutex g_db_mu;
+
+/* ------------------------------------------------------------------ */
+/* Small fs helpers                                                    */
+/* ------------------------------------------------------------------ */
+
+bool file_exists(const std::string &path) {
+  struct stat st {};
+  return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+bool dir_exists(const std::string &path) {
+  struct stat st {};
+  return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+void mkdir_p(const std::string &path) {
+  if (path.empty() || dir_exists(path))
+    return;
+  const size_t slash = path.find_last_of('/');
+  if (slash != std::string::npos && slash > 0)
+    mkdir_p(path.substr(0, slash));
+  (void)mkdir(path.c_str(), 0777);
+}
+
+bool read_file(const std::string &path, std::string &out, size_t max_bytes) {
+  int fd = open(path.c_str(), O_RDONLY);
+  if (fd < 0)
+    return false;
+  out.clear();
+  char buf[8192];
+  for (;;) {
+    const ssize_t n = read(fd, buf, sizeof(buf));
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      close(fd);
+      return false;
+    }
+    if (n == 0)
+      break;
+    if (out.size() + static_cast<size_t>(n) > max_bytes) {
+      close(fd);
+      return false;
+    }
+    out.append(buf, static_cast<size_t>(n));
+  }
+  close(fd);
+  return true;
+}
+
+bool write_file_atomic(const std::string &path, const void *data, size_t len) {
+  const std::string tmp = path + ".oniontmp";
+  int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0)
+    return false;
+  const char *p = static_cast<const char *>(data);
+  size_t off = 0;
+  bool ok = true;
+  while (off < len) {
+    const ssize_t n = write(fd, p + off, len - off);
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      ok = false;
+      break;
+    }
+    off += static_cast<size_t>(n);
+  }
+  if (ok)
+    (void)fsync(fd);
+  close(fd);
+  if (!ok) {
+    (void)unlink(tmp.c_str());
+    return false;
+  }
+  if (rename(tmp.c_str(), path.c_str()) != 0) {
+    (void)unlink(tmp.c_str());
+    return false;
+  }
+  return true;
+}
+
+bool copy_file(const std::string &src, const std::string &dst) {
+  std::string data;
+  if (!read_file(src, data, 64u * 1024u * 1024u))
+    return false;
+  return write_file_atomic(dst, data.data(), data.size());
+}
+
+struct ScopedFullAuth {
+  uintptr_t prev = 0;
+  ScopedFullAuth() { prev = set_proc_authid(getpid(), kFullAuthId); }
+  ~ScopedFullAuth() {
+    if (prev != 0)
+      (void)set_proc_authid(getpid(), prev);
+  }
+};
+
+/* ------------------------------------------------------------------ */
+/* Welcome Hub (app.db)                                                */
+/* ------------------------------------------------------------------ */
+
+bool collect_icon_tables(sqlite3 *db, std::vector<std::string> &tables) {
+  tables.clear();
+  sqlite3_stmt *st = nullptr;
+  if (sqlite3_prepare_v2(db,
+                         "SELECT name FROM sqlite_master WHERE type='table' AND "
+                         "name GLOB 'tbl_iconinfo_*' ORDER BY name",
+                         -1, &st, nullptr) != SQLITE_OK) {
+    return false;
+  }
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    const unsigned char *name = sqlite3_column_text(st, 0);
+    if (name)
+      tables.emplace_back(reinterpret_cast<const char *>(name));
+  }
+  sqlite3_finalize(st);
+
+  /* Keep only real per-user icon tables with titleId + visible columns. */
+  for (size_t i = 0; i < tables.size();) {
+    const std::string pragma = "PRAGMA table_info(\"" + tables[i] + "\")";
+    bool has_tid = false;
+    bool has_vis = false;
+    sqlite3_stmt *pst = nullptr;
+    if (sqlite3_prepare_v2(db, pragma.c_str(), -1, &pst, nullptr) == SQLITE_OK) {
+      while (sqlite3_step(pst) == SQLITE_ROW) {
+        const unsigned char *col = sqlite3_column_text(pst, 1);
+        if (col && sqlite3_stricmp(reinterpret_cast<const char *>(col),
+                                   "titleId") == 0)
+          has_tid = true;
+        if (col && sqlite3_stricmp(reinterpret_cast<const char *>(col),
+                                   "visible") == 0)
+          has_vis = true;
+      }
+    }
+    sqlite3_finalize(pst);
+    if (has_tid && has_vis) {
+      ++i;
+    } else {
+      tables.erase(tables.begin() + static_cast<long>(i));
+    }
+  }
+  return true;
+}
+
+bool icon_table_suffix(const std::string &table, std::string &suffix) {
+  constexpr const char *kPrefix = "tbl_iconinfo_";
+  const size_t plen = std::strlen(kPrefix);
+  if (table.size() <= plen || table.compare(0, plen, kPrefix) != 0)
+    return false;
+  suffix = table.substr(plen);
+  for (char c : suffix) {
+    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_')
+      return false;
+  }
+  return !suffix.empty();
+}
+
+bool exec_sql(sqlite3 *db, const std::string &sql) {
+  char *err = nullptr;
+  const int rc = sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &err);
+  if (rc != SQLITE_OK) {
+    LOG_ERROR("home_features: sql failed: %s (%s)", err ? err : "?", sql.c_str());
+    sqlite3_free(err);
+    return false;
+  }
+  return true;
+}
+
+bool trigger_exists(sqlite3 *db, const std::string &name) {
+  sqlite3_stmt *st = nullptr;
+  bool found = false;
+  if (sqlite3_prepare_v2(db,
+                         "SELECT 1 FROM sqlite_master WHERE type='trigger' AND "
+                         "name=?1",
+                         -1, &st, nullptr) == SQLITE_OK) {
+    sqlite3_bind_text(st, 1, name.c_str(), -1, SQLITE_TRANSIENT);
+    found = sqlite3_step(st) == SQLITE_ROW;
+  }
+  sqlite3_finalize(st);
+  return found;
+}
+
+bool ensure_contentinfo_row(sqlite3 *db, bool *changed) {
+  sqlite3_stmt *st = nullptr;
+  bool exists = false;
+  if (sqlite3_prepare_v2(db,
+                         "SELECT 1 FROM tbl_contentinfo WHERE titleId=?1 LIMIT 1",
+                         -1, &st, nullptr) == SQLITE_OK) {
+    sqlite3_bind_text(st, 1, kWhTitleId, -1, SQLITE_STATIC);
+    exists = sqlite3_step(st) == SQLITE_ROW;
+  }
+  sqlite3_finalize(st);
+  if (exists)
+    return true;
+  const std::string sql =
+      std::string("INSERT INTO tbl_contentinfo (titleId, titleName, "
+                  "installStatus, dispLocation, contentStatus, viewCategory, "
+                  "categoryType, localConceptId) VALUES ('") +
+      kWhTitleId + "', 'Welcome', 0, 147, 0, 'game', 67108864, 'cid:local:" +
+      kWhTitleId + "')";
+  if (!exec_sql(db, sql))
+    return false;
+  *changed = true;
+  return true;
+}
+
+bool ensure_appdb_backup() {
+  const std::string backup = std::string(kDataDir) + "/app.db.bak";
+  if (file_exists(backup))
+    return true;
+  mkdir_p(kDataDir);
+  if (!copy_file(kAppDb, backup)) {
+    LOG_ERROR("home_features: app.db backup failed");
+    return false;
+  }
+  return true;
+}
+
+bool welcome_hub_apply_locked(bool enabled, bool *changed) {
+  if (changed)
+    *changed = false;
+  if (!dir_exists("/system_data/priv/mms"))
+    return false;
+
+  ScopedFullAuth auth;
+  if (!enabled) {
+    /* Disabling also needs no backup. */
+  } else if (!ensure_appdb_backup()) {
+    return false;
+  }
+
+  sqlite3 *db = nullptr;
+  if (sqlite3_open_v2(kAppDb, &db, SQLITE_OPEN_READWRITE, nullptr) !=
+      SQLITE_OK) {
+    LOG_ERROR("home_features: open app.db failed: %s",
+              db ? sqlite3_errmsg(db) : "oom");
+    if (db)
+      sqlite3_close(db);
+    return false;
+  }
+  sqlite3_busy_timeout(db, 5000);
+
+  bool ok = exec_sql(db, "BEGIN IMMEDIATE");
+  std::vector<std::string> tables;
+  if (ok)
+    ok = collect_icon_tables(db, tables);
+  if (ok) {
+    if (enabled) {
+      ok = ensure_contentinfo_row(db, changed);
+    }
+    for (const std::string &table : tables) {
+      if (!ok)
+        break;
+      std::string suffix;
+      const bool named = icon_table_suffix(table, suffix);
+      if (enabled) {
+        const std::string upd = "UPDATE \"" + table +
+                                "\" SET visible=1 WHERE titleId='" +
+                                kWhTitleId + "' AND visible IS NOT 1";
+        ok = exec_sql(db, upd);
+        if (ok && sqlite3_changes(db) > 0 && changed)
+          *changed = true;
+        if (ok && named) {
+          const std::string trg_u = "whact_u_" + suffix;
+          const std::string trg_i = "whact_i_" + suffix;
+          if (!trigger_exists(db, trg_u) || !trigger_exists(db, trg_i)) {
+            auto make_trigger = [&](const std::string &trg_name,
+                                    const char *op) {
+              return "CREATE TRIGGER IF NOT EXISTS \"" + trg_name +
+                     "\" AFTER " + op + " ON \"" + table +
+                     "\" WHEN NEW.titleId='" + kWhTitleId +
+                     "' AND NEW.visible IS NOT 1 BEGIN UPDATE \"" + table +
+                     "\" SET visible=1 WHERE titleId='" + kWhTitleId +
+                     "'; END";
+            };
+            ok = exec_sql(db, make_trigger(trg_u, "UPDATE"));
+            if (ok)
+              ok = exec_sql(db, make_trigger(trg_i, "INSERT"));
+            if (ok && changed)
+              *changed = true;
+          }
+        }
+      } else {
+        if (named) {
+          const bool had_triggers =
+              trigger_exists(db, "whact_u_" + suffix) ||
+              trigger_exists(db, "whact_i_" + suffix);
+          ok = exec_sql(db, "DROP TRIGGER IF EXISTS \"whact_u_" + suffix +
+                                "\"") &&
+               exec_sql(db, "DROP TRIGGER IF EXISTS \"whact_i_" + suffix +
+                                "\"");
+          if (ok && had_triggers && changed)
+            *changed = true;
+        }
+        if (ok) {
+          ok = exec_sql(db, "UPDATE \"" + table +
+                                "\" SET visible=0 WHERE titleId='" +
+                                kWhTitleId + "' AND visible IS NOT 0");
+          if (ok && sqlite3_changes(db) > 0 && changed)
+            *changed = true;
+        }
+      }
+    }
+  }
+  if (ok) {
+    ok = exec_sql(db, "COMMIT");
+  } else {
+    (void)exec_sql(db, "ROLLBACK");
+  }
+  sqlite3_close(db);
+  return ok;
+}
+
+/* ------------------------------------------------------------------ */
+/* HTTP + DNS bypass                                                   */
+/* ------------------------------------------------------------------ */
+
+std::once_flag g_curl_once;
+bool g_curl_ok = false;
+
+void ensure_curl() {
+  std::call_once(g_curl_once, []() {
+    (void)sceNetInit();
+    const CURLcode rc = curl_global_init(CURL_GLOBAL_DEFAULT);
+    g_curl_ok = (rc == CURLE_OK);
+    if (!g_curl_ok)
+      LOG_ERROR("home_features: curl_global_init failed (%d)",
+                static_cast<int>(rc));
+  });
+}
+
+bool host_is_playstation(const std::string &host) {
+  static const char *kSuffix = ".playstation.com";
+  const size_t slen = std::strlen(kSuffix);
+  if (host.size() > slen &&
+      host.compare(host.size() - slen, slen, kSuffix) == 0)
+    return true;
+  return host == "playstation.com";
+}
+
+void collect_nanodns_upstreams(std::vector<std::string> &servers) {
+  std::string ini;
+  if (!read_file("/data/nanodns/nanodns.ini", ini, 64 * 1024))
+    return;
+  bool in_upstream = false;
+  size_t pos = 0;
+  while (pos <= ini.size()) {
+    size_t eol = ini.find('\n', pos);
+    if (eol == std::string::npos)
+      eol = ini.size();
+    std::string line = ini.substr(pos, eol - pos);
+    pos = eol + 1;
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' ||
+                             line.back() == '\t'))
+      line.pop_back();
+    while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+      line.erase(line.begin());
+    if (line.empty() || line[0] == '#' || line[0] == ';')
+      continue;
+    if (line.front() == '[') {
+      in_upstream = line == "[upstream]";
+      continue;
+    }
+    if (!in_upstream)
+      continue;
+    const size_t eq = line.find('=');
+    if (eq == std::string::npos)
+      continue;
+    std::string key = line.substr(0, eq);
+    std::string val = line.substr(eq + 1);
+    while (!key.empty() && key.back() == ' ')
+      key.pop_back();
+    while (!val.empty() && val.front() == ' ')
+      val.erase(val.begin());
+    if (key != "server")
+      continue;
+    struct in_addr a {};
+    if (inet_pton(AF_INET, val.c_str(), &a) == 1)
+      servers.push_back(val);
+  }
+}
+
+void dns_skip_name(const uint8_t *buf, size_t len, size_t &off) {
+  int guard = 0;
+  while (off < len && guard++ < 128) {
+    const uint8_t c = buf[off];
+    if (c == 0) {
+      ++off;
+      return;
+    }
+    if ((c & 0xC0) == 0xC0) {
+      off += 2;
+      return;
+    }
+    off += static_cast<size_t>(c) + 1;
+  }
+}
+
+bool dns_query_a(const std::string &server, const std::string &host,
+                 std::string &ip_out) {
+  uint8_t q[512];
+  size_t n = 0;
+  const uint16_t txid = static_cast<uint16_t>(
+      (static_cast<unsigned>(time(nullptr)) ^ static_cast<unsigned>(getpid()) ^
+       static_cast<unsigned>(reinterpret_cast<uintptr_t>(&n))) &
+      0xFFFFu);
+  q[n++] = static_cast<uint8_t>(txid >> 8);
+  q[n++] = static_cast<uint8_t>(txid & 0xFF);
+  q[n++] = 0x01; /* RD */
+  q[n++] = 0x00;
+  q[n++] = 0x00;
+  q[n++] = 0x01; /* QDCOUNT=1 */
+  for (int i = 0; i < 6; ++i)
+    q[n++] = 0x00;
+  size_t start = 0;
+  while (start <= host.size()) {
+    size_t dot = host.find('.', start);
+    if (dot == std::string::npos)
+      dot = host.size();
+    const size_t lab = dot - start;
+    if (lab == 0 || lab > 63 || n + lab + 2 > sizeof(q))
+      return false;
+    q[n++] = static_cast<uint8_t>(lab);
+    std::memcpy(q + n, host.data() + start, lab);
+    n += lab;
+    if (dot == host.size())
+      break;
+    start = dot + 1;
+  }
+  q[n++] = 0x00;
+  q[n++] = 0x00;
+  q[n++] = 0x01; /* QTYPE A */
+  q[n++] = 0x00;
+  q[n++] = 0x01; /* QCLASS IN */
+
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0)
+    return false;
+  struct sockaddr_in sa {};
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons(53);
+  if (inet_pton(AF_INET, server.c_str(), &sa.sin_addr) != 1) {
+    close(fd);
+    return false;
+  }
+  if (sendto(fd, q, n, 0, reinterpret_cast<struct sockaddr *>(&sa),
+             sizeof(sa)) < 0) {
+    close(fd);
+    return false;
+  }
+  struct pollfd pfd {};
+  pfd.fd = fd;
+  pfd.events = POLLIN;
+  bool found = false;
+  if (poll(&pfd, 1, 2500) > 0) {
+    uint8_t ans[1024];
+    const ssize_t r =
+        recvfrom(fd, ans, sizeof(ans), 0, nullptr, nullptr);
+    if (r >= 12) {
+      const size_t alen = static_cast<size_t>(r);
+      const uint16_t rid =
+          static_cast<uint16_t>((ans[0] << 8) | ans[1]);
+      const uint16_t qd = static_cast<uint16_t>((ans[4] << 8) | ans[5]);
+      const uint16_t an = static_cast<uint16_t>((ans[6] << 8) | ans[7]);
+      if (rid == txid && an > 0) {
+        size_t off = 12;
+        for (uint16_t i = 0; i < qd && off < alen; ++i) {
+          dns_skip_name(ans, alen, off);
+          off += 4;
+        }
+        for (uint16_t i = 0; i < an && off + 10 <= alen; ++i) {
+          dns_skip_name(ans, alen, off);
+          if (off + 10 > alen)
+            break;
+          const uint16_t type =
+              static_cast<uint16_t>((ans[off] << 8) | ans[off + 1]);
+          const uint16_t rdlen =
+              static_cast<uint16_t>((ans[off + 8] << 8) | ans[off + 9]);
+          off += 10;
+          if (off + rdlen > alen)
+            break;
+          if (type == 1 && rdlen == 4) {
+            char ip[INET_ADDRSTRLEN] = {};
+            inet_ntop(AF_INET, ans + off, ip, sizeof(ip));
+            ip_out = ip;
+            found = true;
+            break;
+          }
+          off += rdlen;
+        }
+      }
+    }
+  }
+  close(fd);
+  return found;
+}
+
+std::mutex g_resolve_mu;
+
+struct ResolveEnt {
+  std::string host;
+  std::string ip;
+  time_t expires = 0;
+};
+
+std::vector<ResolveEnt> g_resolve_cache;
+
+void clear_resolve_cache() {
+  std::lock_guard<std::mutex> lock(g_resolve_mu);
+  g_resolve_cache.clear();
+}
+
+bool is_usable_ipv4(const std::string &ip) {
+  struct in_addr a {};
+  if (inet_pton(AF_INET, ip.c_str(), &a) != 1)
+    return false;
+  const uint32_t v = ntohl(a.s_addr);
+  if (v == 0 || v == 0xFFFFFFFFu)
+    return false;
+  /* 198.18.0.0/15 is the benchmarking range used by transparent proxies for
+   * fake-IP answers; the console cannot complete TLS to those addresses. */
+  if ((v & 0xFFFE0000u) == 0xC6120000u)
+    return false;
+  return true;
+}
+
+bool http_get(const std::string &url, std::string &out, long &status,
+              size_t max_bytes);
+
+/* DNS-over-HTTPS fallback: some networks intercept or fake-IP all UDP/53
+ * answers for the console. AliDNS answers plain JSON over HTTPS on an IP
+ * literal, so no DNS is needed to reach it. */
+bool tcp_probe(const std::string &ip, int port, int timeout_ms) {
+  const int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0)
+    return false;
+  struct sockaddr_in sa {};
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons(static_cast<uint16_t>(port));
+  if (inet_pton(AF_INET, ip.c_str(), &sa.sin_addr) != 1) {
+    close(fd);
+    return false;
+  }
+  const int fl = fcntl(fd, F_GETFL, 0);
+  (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+  int rc = connect(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa));
+  bool ok = false;
+  if (rc == 0) {
+    ok = true;
+  } else if (errno == EINPROGRESS) {
+    struct pollfd pfd {};
+    pfd.fd = fd;
+    pfd.events = POLLOUT;
+    if (poll(&pfd, 1, timeout_ms) > 0) {
+      int err = 0;
+      socklen_t len = sizeof(err);
+      if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0)
+        ok = true;
+    }
+  }
+  close(fd);
+  return ok;
+}
+
+bool doh_resolve(const std::string &host, std::string &ip_out) {
+  static const char *kEndpoints[] = {"https://223.5.5.5/resolve?name=",
+                                     "https://223.6.6.6/resolve?name="};
+  for (const char *base : kEndpoints) {
+    const std::string url = std::string(base) + host + "&type=A";
+    std::string body;
+    long status = 0;
+    if (!http_get(url, body, status, 64 * 1024) || status != 200)
+      continue;
+    cJSON *root = cJSON_ParseWithLength(body.data(), body.size());
+    if (!root)
+      continue;
+    std::vector<std::string> candidates;
+    const cJSON *ans = cJSON_GetObjectItemCaseSensitive(root, "Answer");
+    const cJSON *item = nullptr;
+    cJSON_ArrayForEach(item, ans) {
+      const cJSON *type = cJSON_GetObjectItemCaseSensitive(item, "type");
+      const cJSON *data = cJSON_GetObjectItemCaseSensitive(item, "data");
+      if (cJSON_IsNumber(type) && type->valueint == 1 &&
+          cJSON_IsString(data) && is_usable_ipv4(data->valuestring)) {
+        candidates.emplace_back(data->valuestring);
+      }
+    }
+    cJSON_Delete(root);
+    if (candidates.empty())
+      continue;
+    /* Akamai answers can include addresses that are blocked from here; pick
+     * the first one that accepts a TCP connection on 443. */
+    for (const std::string &cand : candidates) {
+      if (tcp_probe(cand, 443, 1200)) {
+        ip_out = cand;
+        LOG_DEBUG("home_features: doh %s -> %s", host.c_str(), ip_out.c_str());
+        return true;
+      }
+    }
+    ip_out = candidates.front();
+    return true;
+  }
+  return false;
+}
+
+bool resolve_bypass_uncached(const std::string &host, std::string &ip_out) {
+  std::vector<std::string> servers;
+  collect_nanodns_upstreams(servers);
+  /* Public resolvers as fallbacks when the configured upstream answers with
+   * a fake-IP placeholder (or does not answer at all). */
+  for (const char *s : {"223.5.5.5", "119.29.29.29", "114.114.114.114"}) {
+    if (std::find(servers.begin(), servers.end(), s) == servers.end())
+      servers.emplace_back(s);
+  }
+  for (const std::string &s : servers) {
+    std::string ip;
+    if (dns_query_a(s, host, ip)) {
+      if (is_usable_ipv4(ip)) {
+        ip_out = ip;
+        LOG_DEBUG("home_features: dns %s via %s -> %s", host.c_str(),
+                  s.c_str(), ip.c_str());
+        return true;
+      }
+      LOG_DEBUG("home_features: dns %s via %s gave unusable %s", host.c_str(),
+                s.c_str(), ip.c_str());
+    }
+  }
+  if (doh_resolve(host, ip_out)) {
+    LOG_DEBUG("home_features: dns %s via DoH -> %s", host.c_str(),
+              ip_out.c_str());
+    return true;
+  }
+  return false;
+}
+
+bool resolve_bypass(const std::string &host, std::string &ip_out,
+                    bool refresh) {
+  if (!file_exists("/data/nanodns/nanodns.ini"))
+    return false; /* console DNS is not hijacked: let libcurl resolve */
+  if (!refresh) {
+    std::lock_guard<std::mutex> lock(g_resolve_mu);
+    for (const auto &e : g_resolve_cache) {
+      if (e.host == host && e.expires > time(nullptr)) {
+        ip_out = e.ip;
+        return true;
+      }
+    }
+  }
+  if (!resolve_bypass_uncached(host, ip_out))
+    return false;
+  {
+    std::lock_guard<std::mutex> lock(g_resolve_mu);
+    bool updated = false;
+    for (auto &e : g_resolve_cache) {
+      if (e.host == host) {
+        e.ip = ip_out;
+        e.expires = time(nullptr) + 600;
+        updated = true;
+        break;
+      }
+    }
+    if (!updated) {
+      if (g_resolve_cache.size() >= 16)
+        g_resolve_cache.erase(g_resolve_cache.begin());
+      g_resolve_cache.push_back(ResolveEnt{host, ip_out, time(nullptr) + 600});
+    }
+  }
+  return true;
+}
+
+std::string url_host(const std::string &url) {
+  const size_t p = url.find("://");
+  if (p == std::string::npos)
+    return {};
+  const size_t b = p + 3;
+  size_t e = url.find_first_of(":/", b);
+  if (e == std::string::npos)
+    e = url.size();
+  return url.substr(b, e - b);
+}
+
+struct WriteCtx {
+  std::string *out = nullptr;
+  size_t max = 0;
+  bool overflow = false;
+};
+
+size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
+  auto *ctx = static_cast<WriteCtx *>(ud);
+  const size_t n = size * nmemb;
+  if (ctx->out->size() + n > ctx->max) {
+    ctx->overflow = true;
+    return 0;
+  }
+  ctx->out->append(ptr, n);
+  return n;
+}
+
+bool http_get(const std::string &url, std::string &out, long &status,
+              size_t max_bytes) {
+  ensure_curl();
+  if (!g_curl_ok)
+    return false;
+  out.clear();
+  status = 0;
+  CURL *c = curl_easy_init();
+  if (!c)
+    return false;
+  WriteCtx ctx;
+  ctx.out = &out;
+  ctx.max = max_bytes;
+  curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+  curl_easy_setopt(c, CURLOPT_USERAGENT,
+                   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36");
+  curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(c, CURLOPT_MAXREDIRS, 3L);
+  curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 6000L);
+  curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, 20000L);
+  const size_t ca_size = static_cast<size_t>(
+      reinterpret_cast<uintptr_t>(onion_curl_ca_bundle_end) -
+      reinterpret_cast<uintptr_t>(onion_curl_ca_bundle_start));
+  struct curl_blob ca {};
+  ca.data = const_cast<unsigned char *>(onion_curl_ca_bundle_start);
+  ca.len = ca_size;
+  ca.flags = CURL_BLOB_NOCOPY;
+  curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &ca);
+  curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
+  curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
+  curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, curl_write_cb);
+  curl_easy_setopt(c, CURLOPT_WRITEDATA, &ctx);
+
+  struct curl_slist *resolve = nullptr;
+  const std::string host = url_host(url);
+  const bool ps_host = !host.empty() && host_is_playstation(host);
+  bool pinned = false;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (resolve) {
+      curl_slist_free_all(resolve);
+      resolve = nullptr;
+    }
+    if (ps_host) {
+      std::string ip;
+      if (resolve_bypass(host, ip, attempt > 0)) {
+        const std::string entry = host + ":443:" + ip;
+        resolve = curl_slist_append(resolve, entry.c_str());
+        curl_easy_setopt(c, CURLOPT_RESOLVE, resolve);
+        pinned = true;
+        LOG_DEBUG("home_features: %s -> %s", host.c_str(), ip.c_str());
+      }
+    }
+    out.clear();
+    ctx.overflow = false;
+    const CURLcode rc = curl_easy_perform(c);
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+    if (rc == CURLE_OK || !pinned || attempt > 0)
+      break;
+    /* A pinned address can go stale (e.g. router proxy fake-IP mapping was
+     * evicted). Resolve again once and retry before giving up. */
+    LOG_WARN("home_features: GET %s failed with pinned address: %s (%d); "
+             "retrying with fresh DNS",
+             url.c_str(), curl_easy_strerror(rc), static_cast<int>(rc));
+  }
+  if (resolve)
+    curl_slist_free_all(resolve);
+  curl_easy_cleanup(c);
+  if (status == 0) {
+    LOG_WARN("home_features: GET %s failed (no HTTP response)", url.c_str());
+    return false;
+  }
+  return !ctx.overflow;
+}
+
+/* ------------------------------------------------------------------ */
+/* Art logo sync                                                       */
+/* ------------------------------------------------------------------ */
+
+std::string orig_dir() { return std::string(kDataDir) + "/artlogo/orig"; }
+std::string cache_dir() { return std::string(kDataDir) + "/artlogo/cache"; }
+
+std::string trim(std::string s) {
+  while (!s.empty() && (s.back() == '\n' || s.back() == '\r' ||
+                        s.back() == ' ' || s.back() == '\t'))
+    s.pop_back();
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t'))
+    s.erase(s.begin());
+  return s;
+}
+
+bool logo_url_from_json(const std::string &json, std::string &url_out) {
+  cJSON *root = cJSON_ParseWithLength(json.data(), json.size());
+  if (!root)
+    return false;
+  bool found = false;
+  const cJSON *media = cJSON_GetObjectItemCaseSensitive(root, "media");
+  const cJSON *images =
+      media ? cJSON_GetObjectItemCaseSensitive(media, "images") : nullptr;
+  const cJSON *img = nullptr;
+  cJSON_ArrayForEach(img, images) {
+    const cJSON *type = cJSON_GetObjectItemCaseSensitive(img, "type");
+    const cJSON *addr = cJSON_GetObjectItemCaseSensitive(img, "url");
+    static const char kImagePrefix[] =
+        "https://image.api.playstation.com/";
+    if (cJSON_IsString(type) && std::strcmp(type->valuestring, "LOGO") == 0 &&
+        cJSON_IsString(addr) &&
+        std::strncmp(addr->valuestring, kImagePrefix,
+                     sizeof(kImagePrefix) - 1) == 0) {
+      url_out = addr->valuestring;
+      found = true;
+      break;
+    }
+  }
+  cJSON_Delete(root);
+  return found;
+}
+
+/* Returns true when the lookup completed (url may be empty = no logo). */
+bool lookup_logo_url(long concept_id, std::string &url_out) {
+  url_out.clear();
+  const std::string cpath =
+      cache_dir() + "/" + std::to_string(concept_id) + ".txt";
+  if (file_exists(cpath)) {
+    std::string cached;
+    if (read_file(cpath, cached, 2048)) {
+      cached = trim(cached);
+      if (!cached.empty() && cached != "none") {
+        url_out = cached;
+        return true;
+      }
+      if (cached == "none") {
+        struct stat st {};
+        if (stat(cpath.c_str(), &st) == 0 &&
+            time(nullptr) - st.st_mtime < kNoneRetrySeconds)
+          return true;
+      }
+    }
+  }
+
+  static const char *kStores[][2] = {
+      {"US", "en-US"}, {"GB", "en-GB"}, {"JP", "ja-JP"}};
+  std::string found;
+  for (const auto &store : kStores) {
+    char url[256];
+    std::snprintf(url, sizeof(url),
+                  "https://m.np.playstation.com/api/catalog/v2/concepts/%ld"
+                  "?country=%s&language=%s&age=99",
+                  concept_id, store[0], store[1]);
+    std::string body;
+    long status = 0;
+    if (!http_get(url, body, status, kMaxJsonBytes)) {
+      /* Transport failure: do not cache, try again later. */
+      return false;
+    }
+    if (status == 200) {
+      if (logo_url_from_json(body, found))
+        break;
+    } else if (status != 404) {
+      return false;
+    }
+  }
+  mkdir_p(cache_dir());
+  const std::string line = found.empty() ? "none" : found;
+  (void)write_file_atomic(cpath, line.data(), line.size());
+  url_out = found;
+  if (found.empty())
+    LOG_INFO("home_features: concept %ld has no store logo", concept_id);
+  return true;
+}
+
+std::string appmeta_folder(const std::string &tid) {
+  static const char *kRoots[] = {"/user/appmeta", "/user/appmeta/external"};
+  for (const char *root : kRoots) {
+    const std::string p = std::string(root) + "/" + tid;
+    if (dir_exists(p))
+      return p;
+  }
+  return {};
+}
+
+bool title_id_ok(const std::string &tid) {
+  if (tid.size() != 9)
+    return false;
+  for (char c : tid) {
+    if (!std::isalnum(static_cast<unsigned char>(c)))
+      return false;
+  }
+  return true;
+}
+
+bool is_store_title(const std::string &tid, long concept_id) {
+  if (concept_id <= 0)
+    return false;
+  if (tid.compare(0, 4, "PPSA") != 0 && tid.compare(0, 4, "CUSA") != 0)
+    return false;
+  const long own = std::strtol(tid.c_str() + 4, nullptr, 10);
+  return concept_id != own;
+}
+
+int restore_all_logos() {
+  int restored = 0;
+  DIR *dir = opendir(orig_dir().c_str());
+  if (!dir)
+    return 0;
+  std::vector<std::string> ids;
+  while (struct dirent *e = readdir(dir)) {
+    const std::string name = e->d_name;
+    if (name.size() == 13 && name.compare(9, 4, ".txt") == 0 &&
+        title_id_ok(name.substr(0, 9)))
+      ids.push_back(name.substr(0, 9));
+  }
+  closedir(dir);
+  if (ids.empty())
+    return 0;
+
+  sqlite3 *db = nullptr;
+  if (sqlite3_open_v2(kAppDb, &db, SQLITE_OPEN_READWRITE, nullptr) !=
+      SQLITE_OK) {
+    if (db)
+      sqlite3_close(db);
+    return 0;
+  }
+  sqlite3_busy_timeout(db, 5000);
+
+  for (const std::string &tid : ids) {
+    std::string orig;
+    (void)read_file(orig_dir() + "/" + tid + ".txt", orig, 4096);
+    orig = trim(orig);
+
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(
+            db,
+            "UPDATE tbl_conceptmetadata SET logoImageInfo="
+            "(CASE WHEN ?1='' THEN NULL ELSE ?1 END) WHERE localConceptId="
+            "(SELECT localConceptId FROM tbl_contentinfo WHERE titleId=?2)",
+            -1, &st, nullptr) == SQLITE_OK) {
+      sqlite3_bind_text(st, 1, orig.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(st, 2, tid.c_str(), -1, SQLITE_TRANSIENT);
+      (void)sqlite3_step(st);
+    }
+    sqlite3_finalize(st);
+
+    const std::string folder = appmeta_folder(tid);
+    if (!folder.empty()) {
+      const std::string logo = folder + "/logo.png";
+      const std::string bak = logo + ".onionbak";
+      if (file_exists(bak))
+        (void)rename(bak.c_str(), logo.c_str());
+      else
+        (void)unlink(logo.c_str());
+    }
+    (void)unlink((orig_dir() + "/" + tid + ".txt").c_str());
+    ++restored;
+    LOG_INFO("home_features: restored logo for %s", tid.c_str());
+  }
+  sqlite3_close(db);
+  return restored;
+}
+
+/* Some store logo assets are WebP (RIFF/WEBP) even though the URL ends .png;
+ * the home screen wants a real PNG, so decode and re-encode here. */
+bool convert_webp_to_png(const std::string &in, std::string &out) {
+  if (in.size() < 16 || in.compare(0, 4, "RIFF") != 0 ||
+      in.compare(8, 4, "WEBP") != 0)
+    return false;
+  int w = 0;
+  int h = 0;
+  if (!WebPGetInfo(reinterpret_cast<const uint8_t *>(in.data()), in.size(), &w,
+                   &h) ||
+      w <= 0 || h <= 0 || w > 4096 || h > 2048)
+    return false;
+  uint8_t *rgba =
+      WebPDecodeRGBA(reinterpret_cast<const uint8_t *>(in.data()), in.size(),
+                     &w, &h);
+  if (!rgba)
+    return false;
+  png_image image {};
+  image.version = PNG_IMAGE_VERSION;
+  image.width = static_cast<png_uint_32>(w);
+  image.height = static_cast<png_uint_32>(h);
+  image.format = PNG_FORMAT_RGBA;
+  png_alloc_size_t size = 0;
+  bool ok = png_image_write_to_memory(&image, nullptr, &size, 0, rgba, 0,
+                                      nullptr) != 0 &&
+            size > 0;
+  if (ok) {
+    out.resize(size);
+    image.warning_or_error = 0;
+    ok = png_image_write_to_memory(&image, out.data(), &size, 0, rgba, 0,
+                                   nullptr) != 0;
+    if (ok)
+      out.resize(size);
+  }
+  WebPFree(rgba);
+  if (ok)
+    LOG_DEBUG("home_features: converted WebP logo %dx%d to PNG", w, h);
+  return ok;
+}
+
+int apply_logos() {
+  if (!dir_exists("/system_data/priv/mms"))
+    return 0;
+  mkdir_p(orig_dir());
+  mkdir_p(cache_dir());
+  /* Fresh lookups per sync so router/proxy DNS mappings are current. */
+  clear_resolve_cache();
+
+  struct Row {
+    std::string tid;
+    std::string local_cid;
+    std::string logo_info;
+    long concept_id = 0;
+  };
+  std::vector<Row> rows;
+  {
+    sqlite3 *db = nullptr;
+    if (sqlite3_open_v2(kAppDb, &db, SQLITE_OPEN_READWRITE, nullptr) !=
+        SQLITE_OK) {
+      if (db)
+        sqlite3_close(db);
+      return 0;
+    }
+    sqlite3_busy_timeout(db, 5000);
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT c.titleId, m.localConceptId, IFNULL(m.logoImageInfo,''), "
+            "IFNULL(m.conceptId,0) FROM tbl_contentinfo c JOIN "
+            "tbl_conceptmetadata m ON m.localConceptId=c.localConceptId",
+            -1, &st, nullptr) == SQLITE_OK) {
+      while (sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char *t = sqlite3_column_text(st, 0);
+        const unsigned char *l = sqlite3_column_text(st, 1);
+        const unsigned char *v = sqlite3_column_text(st, 2);
+        if (!t || !l)
+          continue;
+        Row r;
+        r.tid = reinterpret_cast<const char *>(t);
+        r.local_cid = reinterpret_cast<const char *>(l);
+        r.logo_info = v ? reinterpret_cast<const char *>(v) : "";
+        r.concept_id = static_cast<long>(sqlite3_column_int64(st, 3));
+        rows.push_back(std::move(r));
+      }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+  }
+
+  int applied = 0;
+  for (const Row &r : rows) {
+    if (!title_id_ok(r.tid) || !is_store_title(r.tid, r.concept_id))
+      continue;
+    const std::string folder = appmeta_folder(r.tid);
+    if (folder.empty())
+      continue;
+    const std::string target = folder + "/logo.png";
+    if (r.logo_info.compare(0, target.size(), target) == 0 &&
+        file_exists(target))
+      continue;
+
+    const std::string orig_path = orig_dir() + "/" + r.tid + ".txt";
+    const bool ours = file_exists(orig_path);
+    if (!ours && !r.logo_info.empty())
+      continue; /* the page already has its own logo: leave it alone */
+
+    std::string url;
+    if (!lookup_logo_url(r.concept_id, url) || url.empty())
+      continue;
+
+    std::string png;
+    long status = 0;
+    if (!http_get(url, png, status, kMaxLogoBytes) || status != 200) {
+      LOG_WARN("home_features: logo download failed for %s (status %ld)",
+               r.tid.c_str(), status);
+      continue;
+    }
+    bool is_png = png.size() > 64 &&
+                  png.compare(0, 8, "\x89PNG\r\n\x1a\n", 8) == 0;
+    if (!is_png) {
+      std::string converted;
+      if (convert_webp_to_png(png, converted)) {
+        png.swap(converted);
+        is_png = png.size() > 64 &&
+                 png.compare(0, 8, "\x89PNG\r\n\x1a\n", 8) == 0;
+      }
+    }
+    if (!is_png) {
+      LOG_WARN("home_features: logo for %s is not PNG/WebP (%zu bytes)",
+               r.tid.c_str(), png.size());
+      continue;
+    }
+
+    if (!ours) {
+      if (!write_file_atomic(orig_path, r.logo_info.data(),
+                             r.logo_info.size())) {
+        LOG_ERROR("home_features: cannot record original logo info for %s",
+                  r.tid.c_str());
+        continue;
+      }
+      const std::string bak = target + ".onionbak";
+      if (file_exists(target) && !file_exists(bak))
+        (void)rename(target.c_str(), bak.c_str());
+    }
+    if (!write_file_atomic(target, png.data(), png.size())) {
+      LOG_ERROR("home_features: cannot write %s", target.c_str());
+      continue;
+    }
+    const std::string value =
+        target + "?ts=" + std::to_string(static_cast<long long>(time(nullptr)));
+    bool updated = false;
+    sqlite3 *db = nullptr;
+    if (sqlite3_open_v2(kAppDb, &db, SQLITE_OPEN_READWRITE, nullptr) ==
+        SQLITE_OK) {
+      sqlite3_busy_timeout(db, 5000);
+      sqlite3_stmt *st = nullptr;
+      if (sqlite3_prepare_v2(
+              db,
+              "UPDATE tbl_conceptmetadata SET logoImageInfo=?1 WHERE "
+              "localConceptId=?2",
+              -1, &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, value.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, r.local_cid.c_str(), -1, SQLITE_TRANSIENT);
+        updated = sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(db) > 0;
+      }
+      sqlite3_finalize(st);
+      sqlite3_close(db);
+    }
+    if (updated) {
+      ++applied;
+      LOG_INFO("home_features: art logo applied for %s (%s)", r.tid.c_str(),
+               url.c_str());
+    } else {
+      LOG_WARN("home_features: logo db update failed for %s", r.tid.c_str());
+    }
+  }
+  return applied;
+}
+
+/* ------------------------------------------------------------------ */
+/* Worker thread                                                       */
+/* ------------------------------------------------------------------ */
+
+struct WorkerState {
+  pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+  pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+  pthread_t thread{};
+  bool started = false;
+  bool stop = false;
+  bool pending_welcome = false;
+  bool pending_restart = false;
+  bool pending_logo = false;
+};
+
+WorkerState g_worker;
+std::atomic_bool g_stopping{false};
+
+/* Poll for the SceShellUI instance the system respawns after we kill the old
+ * one.  Returns the new PID (>1) or -1 on timeout / daemon shutdown. */
+int wait_for_shellui_respawn(int old_pid, uint32_t timeout_ms) {
+  const uint32_t step_ms = 250;
+  for (uint32_t waited = 0; waited <= timeout_ms; waited += step_ms) {
+    if (g_stopping.load()) {
+      return -1;
+    }
+    const int pid = get_shellui_pid();
+    if (pid > 1 && pid != old_pid && isProcessAlive(pid)) {
+      return pid;
+    }
+    usleep(step_ms * 1000);
+  }
+  return -1;
+}
+
+void *worker_main(void *) {
+  for (;;) {
+    bool do_welcome = false;
+    bool do_restart = false;
+    bool do_logo = false;
+    bool periodic = false;
+    pthread_mutex_lock(&g_worker.mu);
+    if (!g_worker.stop && !g_worker.pending_welcome && !g_worker.pending_logo) {
+      struct timespec ts {};
+      clock_gettime(CLOCK_REALTIME, &ts);
+      ts.tv_sec += 60;
+      const int rc = pthread_cond_timedwait(&g_worker.cv, &g_worker.mu, &ts);
+      if (rc == ETIMEDOUT)
+        periodic = true;
+    }
+    if (g_worker.stop) {
+      pthread_mutex_unlock(&g_worker.mu);
+      break;
+    }
+    do_welcome = g_worker.pending_welcome;
+    do_restart = g_worker.pending_restart;
+    do_logo = g_worker.pending_logo || periodic;
+    g_worker.pending_welcome = false;
+    g_worker.pending_restart = false;
+    g_worker.pending_logo = false;
+    pthread_mutex_unlock(&g_worker.mu);
+
+    const onion::Settings s = g_settings.snapshot();
+
+    if (do_welcome) {
+      bool changed = false;
+      bool ok = false;
+      {
+        std::lock_guard<std::mutex> lock(g_db_mu);
+        ok = welcome_hub_apply_locked(s.welcome_hub_enabled, &changed);
+      }
+      if (ok) {
+        LOG_INFO("home_features: welcome hub %s (changed=%d)",
+                 s.welcome_hub_enabled ? "enabled" : "disabled", changed);
+        if (changed) {
+          onion_notify(true, s.welcome_hub_enabled
+                                ? "notify.welcome_hub.enabled"
+                                : "notify.welcome_hub.disabled");
+        }
+        if (changed && do_restart) {
+          /* Give the toolbox/settings reply time to finish before ShellUI dies. */
+          usleep(1200 * 1000);
+          const int pid = get_shellui_pid();
+          if (pid > 1) {
+            LOG_INFO("home_features: restarting SceShellUI pid=%d", pid);
+            force_kill_proc(pid);
+            /* The system respawns SceShellUI, but the SysCore EXEC event does
+             * not reliably reach the toolbox recovery path (e.g. the new PID's
+             * exec identity is not recognised).  Wait for the replacement and
+             * ask for toolbox recovery explicitly; the recovery scheduler
+             * dedups with any SysCore-triggered job for the same PID. */
+            const int new_pid = wait_for_shellui_respawn(pid, 30000);
+            if (new_pid > 1) {
+              LOG_INFO("home_features: SceShellUI respawned pid=%d (old=%d); "
+                       "requesting toolbox recovery",
+                       new_pid, pid);
+              toolbox_on_shellui_respawn(new_pid);
+            } else if (!g_stopping.load()) {
+              LOG_WARN("home_features: SceShellUI did not respawn within 30s "
+                       "(old pid=%d)",
+                       pid);
+            }
+          }
+        }
+      } else {
+        LOG_ERROR("home_features: welcome hub apply failed");
+        onion_notify(true, "notify.welcome_hub.failed");
+      }
+    }
+
+    if (do_logo) {
+      int n = 0;
+      ScopedFullAuth logo_auth;
+      {
+        std::lock_guard<std::mutex> lock(g_db_mu);
+        if (s.art_logo_enabled) {
+          n = apply_logos();
+          LOG_DEBUG("home_features: art logo sync applied %d", n);
+        } else {
+          n = restore_all_logos();
+          if (n > 0)
+            LOG_INFO("home_features: restored %d art logo(s)", n);
+        }
+      }
+      (void)n;
+    }
+  }
+  return nullptr;
+}
+
+} // namespace
+
+bool welcome_hub_apply(bool enabled, bool *changed) {
+  std::lock_guard<std::mutex> lock(g_db_mu);
+  return welcome_hub_apply_locked(enabled, changed);
+}
+
+int art_logo_sync(bool enabled) {
+  std::lock_guard<std::mutex> lock(g_db_mu);
+  return enabled ? apply_logos() : restore_all_logos();
+}
+
+bool start() noexcept {
+  pthread_mutex_lock(&g_worker.mu);
+  if (g_worker.started) {
+    pthread_mutex_unlock(&g_worker.mu);
+    return true;
+  }
+  g_worker.stop = false;
+  g_stopping.store(false);
+  const int rc =
+      pthread_create(&g_worker.thread, nullptr, worker_main, nullptr);
+  if (rc != 0) {
+    pthread_mutex_unlock(&g_worker.mu);
+    LOG_ERROR("home_features: worker thread create failed (%d)", rc);
+    return false;
+  }
+  g_worker.started = true;
+  pthread_mutex_unlock(&g_worker.mu);
+  return true;
+}
+
+void stop() noexcept {
+  pthread_mutex_lock(&g_worker.mu);
+  if (!g_worker.started) {
+    pthread_mutex_unlock(&g_worker.mu);
+    return;
+  }
+  g_worker.stop = true;
+  g_stopping.store(true);
+  pthread_cond_broadcast(&g_worker.cv);
+  const pthread_t th = g_worker.thread;
+  g_worker.started = false;
+  pthread_mutex_unlock(&g_worker.mu);
+  (void)pthread_join(th, nullptr);
+}
+
+void notify_settings(const onion::Settings &previous,
+                     const onion::Settings &next, bool was_loaded) noexcept {
+  const bool wh_changed =
+      !was_loaded || previous.welcome_hub_enabled != next.welcome_hub_enabled;
+  const bool logo_changed =
+      !was_loaded || previous.art_logo_enabled != next.art_logo_enabled;
+  const bool restart_ui =
+      was_loaded && previous.welcome_hub_enabled != next.welcome_hub_enabled;
+  const bool want_logo = logo_changed || next.art_logo_enabled;
+  if (!wh_changed && !want_logo)
+    return;
+
+  pthread_mutex_lock(&g_worker.mu);
+  if (wh_changed) {
+    g_worker.pending_welcome = true;
+    if (restart_ui)
+      g_worker.pending_restart = true;
+  }
+  if (want_logo)
+    g_worker.pending_logo = true;
+  pthread_cond_broadcast(&g_worker.cv);
+  pthread_mutex_unlock(&g_worker.mu);
+}
+
+} // namespace onion::daemon::home_features

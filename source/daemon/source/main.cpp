@@ -45,6 +45,7 @@ along with this program; see the file COPYING. If not, see
 #include "daemon_housekeeping.hpp"
 #include "globalconf.hpp"
 #include "force_120hz.hpp"
+#include "home_features.hpp"
 #include "ipc.hpp"
 #include "plugin_ipc_server.hpp"
 #include "plugin_manager_runtime.hpp"
@@ -150,6 +151,9 @@ bool start_daemon_services() {
 
   if (!fps_sampler_start())
     LOG_WARN("[daemon] FPS sampler service failed to start");
+
+  if (!onion::daemon::home_features::start())
+    LOG_WARN("[daemon] home features worker failed to start");
 
   return true;
 }

@@ -788,6 +788,30 @@ void toolbox_on_resume() {
   start_shellui_recovery(pid, /*is_rest_resume=*/true);
 }
 
+void toolbox_watchdog_tick() {
+  if (g_stack_shutting_down.load(std::memory_order_acquire))
+    return;
+  const DaemonPowerState power = daemon_power_state_get();
+  if (daemon_power_state_is_sleeping(power) ||
+      daemon_power_state_in_standby_cycle())
+    return;
+  const pid_t live = toolbox_live_pid();
+  if (live <= 1)
+    return;
+  if (toolbox_already_ready(live)) {
+    toolbox_remember_pid(live);
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> worker_lock(g_rest_worker_mutex);
+    if (g_rest_worker_running)
+      return;
+  }
+  LOG_INFO("watchdog: SceShellUI pid=%d has no toolbox; requesting injection",
+           static_cast<int>(live));
+  toolbox_on_shellui_respawn(live);
+}
+
 void toolbox_inject_stop() noexcept {
   pthread_t thread_to_join{};
   bool should_join = false;

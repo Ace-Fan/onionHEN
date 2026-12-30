@@ -16,6 +16,7 @@
 
 #include "home_features.hpp"
 #include "daemon_ops.hpp"
+#include "daemon_power_state.hpp"
 #include "globalconf.hpp"
 
 #include <onion/log.h>
@@ -311,6 +312,39 @@ bool ensure_appdb_backup() {
   return true;
 }
 
+/* Read-only state check used by the periodic watchdog: true when a user icon
+ * table exists in which the hub row is still hidden. */
+bool welcome_hub_needs_repair_locked() {
+  ScopedFullAuth auth;
+  sqlite3 *db = nullptr;
+  if (sqlite3_open_v2(kAppDb, &db, SQLITE_OPEN_READONLY, nullptr) !=
+      SQLITE_OK) {
+    if (db)
+      sqlite3_close(db);
+    return false;
+  }
+  sqlite3_busy_timeout(db, 3000);
+  bool need = false;
+  std::vector<std::string> tables;
+  if (collect_icon_tables(db, tables)) {
+    for (const std::string &table : tables) {
+      sqlite3_stmt *st = nullptr;
+      const std::string sql = "SELECT 1 FROM \"" + table +
+                              "\" WHERE titleId='" + kWhTitleId +
+                              "' AND visible IS NOT 1 LIMIT 1";
+      if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW)
+          need = true;
+      }
+      sqlite3_finalize(st);
+      if (need)
+        break;
+    }
+  }
+  sqlite3_close(db);
+  return need;
+}
+
 bool welcome_hub_apply_locked(bool enabled, bool *changed) {
   if (changed)
     *changed = false;
@@ -356,23 +390,21 @@ bool welcome_hub_apply_locked(bool enabled, bool *changed) {
         if (ok && sqlite3_changes(db) > 0 && changed)
           *changed = true;
         if (ok && named) {
-          const std::string trg_u = "whact_u_" + suffix;
-          const std::string trg_i = "whact_i_" + suffix;
-          if (!trigger_exists(db, trg_u) || !trigger_exists(db, trg_i)) {
-            auto make_trigger = [&](const std::string &trg_name,
-                                    const char *op) {
-              return "CREATE TRIGGER IF NOT EXISTS \"" + trg_name +
-                     "\" AFTER " + op + " ON \"" + table +
-                     "\" WHEN NEW.titleId='" + kWhTitleId +
-                     "' AND NEW.visible IS NOT 1 BEGIN UPDATE \"" + table +
-                     "\" SET visible=1 WHERE titleId='" + kWhTitleId +
-                     "'; END";
-            };
-            ok = exec_sql(db, make_trigger(trg_u, "UPDATE"));
-            if (ok)
-              ok = exec_sql(db, make_trigger(trg_i, "INSERT"));
-            if (ok && changed)
-              *changed = true;
+          /* Older builds added whact_* triggers to keep the row visible.  The
+           * system rejects the modified schema when it migrates app.db (e.g.
+           * after a console language change), reporting a corrupted database
+           * and rebuilding it.  Keep the stock schema and let the watchdog
+           * re-apply visibility instead. */
+          for (const char *op : {"u", "i"}) {
+            const std::string trg =
+                std::string("whact_") + op + "_" + suffix;
+            if (trigger_exists(db, trg)) {
+              ok = exec_sql(db, "DROP TRIGGER IF EXISTS \"" + trg + "\"");
+              if (ok && changed)
+                *changed = true;
+              if (!ok)
+                break;
+            }
           }
         }
       } else {
@@ -1063,6 +1095,8 @@ StoreLocale resolve_store_locale() {
   int lang = -1;
   (void)read_system_language_enum(lang);
   std::string country = read_psn_country_code();
+  LOG_DEBUG("home_features: locale raw lang=%d country='%s'", lang,
+            country.c_str());
   for (char &c : country)
     c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
   if (country.size() != 2)
@@ -1525,20 +1559,32 @@ int wait_for_shellui_respawn(int old_pid, uint32_t timeout_ms) {
   return -1;
 }
 
+uint64_t monotonic_ms() noexcept {
+  struct timespec ts {};
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+    return 0;
+  return static_cast<uint64_t>(ts.tv_sec) * 1000ull +
+         static_cast<uint64_t>(ts.tv_nsec / 1000000ull);
+}
+
+/* How often the art logo state is re-checked while enabled. */
+constexpr uint64_t kLogoPeriodicMs = 5 * 60 * 1000;
+
 void *worker_main(void *) {
+  uint64_t last_logo_sync_ms = 0;
   for (;;) {
     bool do_welcome = false;
     bool do_restart = false;
     bool do_logo = false;
-    bool periodic = false;
+    bool tick = false;
     pthread_mutex_lock(&g_worker.mu);
     if (!g_worker.stop && !g_worker.pending_welcome && !g_worker.pending_logo) {
       struct timespec ts {};
       clock_gettime(CLOCK_REALTIME, &ts);
-      ts.tv_sec += 60;
+      ts.tv_sec += 5;
       const int rc = pthread_cond_timedwait(&g_worker.cv, &g_worker.mu, &ts);
       if (rc == ETIMEDOUT)
-        periodic = true;
+        tick = true;
     }
     if (g_worker.stop) {
       pthread_mutex_unlock(&g_worker.mu);
@@ -1546,13 +1592,51 @@ void *worker_main(void *) {
     }
     do_welcome = g_worker.pending_welcome;
     do_restart = g_worker.pending_restart;
-    do_logo = g_worker.pending_logo || periodic;
+    do_logo = g_worker.pending_logo;
+    const bool explicit_work = do_welcome || do_logo || do_restart;
     g_worker.pending_welcome = false;
     g_worker.pending_restart = false;
     g_worker.pending_logo = false;
     pthread_mutex_unlock(&g_worker.mu);
 
     const onion::Settings s = g_settings.snapshot();
+    if (daemon_power_state_get() != DaemonPowerState::Working) {
+      /* Never write app.db while the console is suspended, resuming or
+       * shutting down: a write cut short at a power transition (hot journal)
+       * makes the system report a corrupted database and rebuild it on the
+       * next boot.  Keep the request pending and retry when WORKING again. */
+      if (explicit_work) {
+        pthread_mutex_lock(&g_worker.mu);
+        if (do_welcome)
+          g_worker.pending_welcome = true;
+        if (do_restart)
+          g_worker.pending_restart = true;
+        if (do_logo)
+          g_worker.pending_logo = true;
+        pthread_mutex_unlock(&g_worker.mu);
+      }
+      usleep(1000 * 1000);
+      continue;
+    }
+
+    if (!do_welcome && tick && s.welcome_hub_enabled) {
+      bool need = false;
+      {
+        std::lock_guard<std::mutex> lock(g_db_mu);
+        need = welcome_hub_needs_repair_locked();
+      }
+      if (need) {
+        LOG_INFO("home_features: welcome hub hidden by the system; repairing");
+        do_welcome = true;
+        do_restart = true;
+      }
+    }
+
+    if (!do_logo && tick && s.art_logo_enabled) {
+      const uint64_t now_ms = monotonic_ms();
+      if (now_ms - last_logo_sync_ms >= kLogoPeriodicMs)
+        do_logo = true;
+    }
 
     if (do_welcome) {
       bool changed = false;
@@ -1601,6 +1685,7 @@ void *worker_main(void *) {
     }
 
     if (do_logo) {
+      last_logo_sync_ms = monotonic_ms();
       int n = 0;
       /* The registry/system-service queries used to detect the storefront
        * need the daemon's own credentials: resolve the locale before

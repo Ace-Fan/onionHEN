@@ -94,6 +94,14 @@ void toolbox_on_new_shellui(pid_t pid);
 void toolbox_on_shellui_respawn(pid_t pid);
 /** Reconcile the current ShellUI after the WORKING power-state transition. */
 void toolbox_on_resume();
+/**
+ * Periodic safety net (called from the housekeeping timer): if a live
+ * SceShellUI exists without a ready toolbox and no recovery job is running,
+ * request injection for it.  Catches system-initiated ShellUI restarts (e.g.
+ * changing the console language) whose NOTE_EXEC identity check does not
+ * identify SceShellUI.
+ */
+void toolbox_watchdog_tick();
 /** Stop and join any in-flight deferred toolbox rest-inject worker. */
 void toolbox_inject_stop() noexcept;
 /** Poll power-state transition + deferred NOTE_EXEC flag for resume recovery. */

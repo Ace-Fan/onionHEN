@@ -81,6 +81,7 @@ void on_resume_timer(uintptr_t, void *opaque) {
 
   switch (self->phase) {
   case ResumePhase::Monitoring: {
+    toolbox_watchdog_tick();
     const DaemonPowerState power_state = daemon_power_state_get();
     const bool sleeping = daemon_power_state_is_sleeping(power_state);
     if (toolbox_poll_resume_recovery(

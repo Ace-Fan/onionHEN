@@ -93,7 +93,7 @@ OnionHEN 离不开 PS5 自制软件与逆向社区的长期积累。
   </a>
 </p>
 
-- **贡献者**：[kvnhrt](https://github.com/kvnhrt)、[Modmycon](https://github.com/Modmycon)、[bobrass](https://github.com/bobrass)、[Eskiell](https://github.com/Eskiell)、[Firat17aze](https://github.com/Firat17aze)
+- **贡献者**：[kvnhrt](https://github.com/kvnhrt)、[Modmycon](https://github.com/Modmycon)、[bobrass](https://github.com/bobrass)、[Eskiell](https://github.com/Eskiell)、[Firat17aze](https://github.com/Firat17aze)、songwufan/Kris
 - **特别感谢** MasonStorm/RunningmanUk420 协助适配 PS5 14.42 固件。
 - **特别感谢** songwufan/Kris 提供 PS5 14.40 固件。
 - **渊源**：[etaHEN](https://github.com/LightningMods/etaHEN)（LightningMods）· [GoldHEN](https://github.com/GoldHEN/GoldHEN)（SiSTR0）

@@ -93,7 +93,7 @@ OnionHEN exists because of the PS5 homebrew and reverse-engineering community.
   </a>
 </p>
 
-- **Contributors**: [kvnhrt](https://github.com/kvnhrt), [Modmycon](https://github.com/Modmycon), [bobrass](https://github.com/bobrass), [Eskiell](https://github.com/Eskiell), [Firat17aze](https://github.com/Firat17aze)
+- **Contributors**: [kvnhrt](https://github.com/kvnhrt), [Modmycon](https://github.com/Modmycon), [bobrass](https://github.com/bobrass), [Eskiell](https://github.com/Eskiell), [Firat17aze](https://github.com/Firat17aze), songwufan/Kris
 - **Special thanks** to MasonStorm/RunningmanUk420 for helping add support for PS5 firmware 14.42.
 - **Special thanks** to songwufan/Kris for providing PS5 firmware 14.40.
 - **Lineage**: [etaHEN](https://github.com/LightningMods/etaHEN) (LightningMods) · [GoldHEN](https://github.com/GoldHEN/GoldHEN) (SiSTR0)

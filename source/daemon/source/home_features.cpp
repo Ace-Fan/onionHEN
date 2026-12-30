@@ -868,6 +868,10 @@ bool http_get(const std::string &url, std::string &out, long &status,
 std::string orig_dir() { return std::string(kDataDir) + "/artlogo/orig"; }
 std::string cache_dir() { return std::string(kDataDir) + "/artlogo/cache"; }
 
+/* Cached "no logo" misses: current marker and the legacy one (re-resolved). */
+constexpr const char *kNoLogoCache = "none2";
+constexpr const char *kLegacyNoLogoCache = "none";
+
 std::string trim(std::string s) {
   while (!s.empty() && (s.back() == '\n' || s.back() == '\r' ||
                         s.back() == ' ' || s.back() == '\t'))
@@ -881,24 +885,37 @@ bool logo_url_from_json(const std::string &json, std::string &url_out) {
   cJSON *root = cJSON_ParseWithLength(json.data(), json.size());
   if (!root)
     return false;
-  bool found = false;
+  static const char kImagePrefix[] =
+      "https://image.api.playstation.com/";
   const cJSON *media = cJSON_GetObjectItemCaseSensitive(root, "media");
   const cJSON *images =
       media ? cJSON_GetObjectItemCaseSensitive(media, "images") : nullptr;
+  std::string fallback;
+  bool found = false;
   const cJSON *img = nullptr;
   cJSON_ArrayForEach(img, images) {
     const cJSON *type = cJSON_GetObjectItemCaseSensitive(img, "type");
     const cJSON *addr = cJSON_GetObjectItemCaseSensitive(img, "url");
-    static const char kImagePrefix[] =
-        "https://image.api.playstation.com/";
-    if (cJSON_IsString(type) && std::strcmp(type->valuestring, "LOGO") == 0 &&
-        cJSON_IsString(addr) &&
+    if (!cJSON_IsString(type) || !cJSON_IsString(addr) ||
         std::strncmp(addr->valuestring, kImagePrefix,
-                     sizeof(kImagePrefix) - 1) == 0) {
+                     sizeof(kImagePrefix) - 1) != 0) {
+      continue;
+    }
+    if (std::strcmp(type->valuestring, "LOGO") == 0) {
       url_out = addr->valuestring;
       found = true;
       break;
     }
+    /* Store applications (e.g. YouTube) publish APPLICATION_LOGO instead of
+     * the game-style LOGO; keep it as a fallback for concepts without LOGO. */
+    if (fallback.empty() &&
+        std::strcmp(type->valuestring, "APPLICATION_LOGO") == 0) {
+      fallback = addr->valuestring;
+    }
+  }
+  if (!found && !fallback.empty()) {
+    url_out = fallback;
+    found = true;
   }
   cJSON_Delete(root);
   return found;
@@ -913,11 +930,15 @@ bool lookup_logo_url(long concept_id, std::string &url_out) {
     std::string cached;
     if (read_file(cpath, cached, 2048)) {
       cached = trim(cached);
-      if (!cached.empty() && cached != "none") {
+      if (!cached.empty() && cached != kNoLogoCache &&
+          cached != kLegacyNoLogoCache) {
         url_out = cached;
         return true;
       }
-      if (cached == "none") {
+      /* Only the current marker is honoured as a cached miss; the legacy
+       * "none" marker is re-resolved once so concepts that gained an
+       * APPLICATION_LOGO logo are picked up immediately. */
+      if (cached == kNoLogoCache) {
         struct stat st {};
         if (stat(cpath.c_str(), &st) == 0 &&
             time(nullptr) - st.st_mtime < kNoneRetrySeconds)
@@ -949,7 +970,7 @@ bool lookup_logo_url(long concept_id, std::string &url_out) {
     }
   }
   mkdir_p(cache_dir());
-  const std::string line = found.empty() ? "none" : found;
+  const std::string line = found.empty() ? kNoLogoCache : found;
   (void)write_file_atomic(cpath, line.data(), line.size());
   url_out = found;
   if (found.empty())

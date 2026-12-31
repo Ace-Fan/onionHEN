@@ -1,0 +1,4 @@
+add_library(onion_plugin_session STATIC source/plugin_session.cpp)
+onion_configure_library(onion_plugin_session CXX_STANDARD 20 NO_EXCEPTIONS)
+target_include_directories(onion_plugin_session PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(onion_plugin_session PUBLIC onion_plugin_ui)

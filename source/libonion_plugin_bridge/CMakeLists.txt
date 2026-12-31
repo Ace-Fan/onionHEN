@@ -1,0 +1,4 @@
+add_library(onion_plugin_bridge STATIC source/plugin_ui_bridge.cpp)
+onion_configure_library(onion_plugin_bridge CXX_STANDARD 20)
+target_include_directories(onion_plugin_bridge PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(onion_plugin_bridge PUBLIC onion_plugin_ui)

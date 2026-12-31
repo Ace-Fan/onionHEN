@@ -37,6 +37,9 @@ int sceKernelTerminateProcess(int pid, int *ret);
 
 // set_proc_authid from libonion_proc — freestanding kernel types, include carefully
 extern "C" uintptr_t set_proc_authid(pid_t pid, uintptr_t new_authid);
+// Shared self-authid guard (same one used by home_features and ptrace windows)
+extern "C" bool onion_full_auth_acquire(void);
+extern "C" void onion_full_auth_release(void);
 
 struct NonStupidIovec {
   const void *iov_base;
@@ -253,7 +256,11 @@ void force_kill_proc(int pid) {
   }
 
   #define DECID_AUTH_ID 0x4800000000000022 // required for killing with sceKernelTerminateProcess / sys_proc_term  syscall
-  uintptr_t authid = set_proc_authid(getpid(), DECID_AUTH_ID);
+  // Serialize the DECID_AUTH_ID switch with every other self-authid change
+  // (ptrace windows, app.db writes), otherwise a concurrent guard records or
+  // restores the wrong authid and leaves the daemon permanently elevated.
+  const bool auth_guarded = onion_full_auth_acquire();
+  const uintptr_t authid = set_proc_authid(getpid(), DECID_AUTH_ID);
 
   LOG_INFO("Terminating pid=%d", pid);
   int ret = 0;
@@ -269,7 +276,10 @@ void force_kill_proc(int pid) {
     LOG_INFO("Successfully terminated process with PID: %d", pid);
   }
 
-  set_proc_authid(getpid(), authid); // Restore original authid
+  if (authid != 0)
+    set_proc_authid(getpid(), authid); // Restore authid taken under the guard
+  if (auth_guarded)
+    onion_full_auth_release();
 }
 
 static void shutdown_owned_process(const char *label, pid_t pid) {

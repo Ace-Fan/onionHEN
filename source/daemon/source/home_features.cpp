@@ -63,7 +63,8 @@
 #include <vector>
 
 extern "C" {
-uintptr_t set_proc_authid(pid_t pid, uintptr_t new_authid);
+bool onion_full_auth_acquire(void);
+void onion_full_auth_release(void);
 int sceNetInit(void);
 int sceSystemServiceParamGetInt(int param_id, int *value);
 int sceRegMgrGetInt(long reg_id, int *value);
@@ -93,7 +94,6 @@ namespace {
 constexpr const char *kAppDb = "/system_data/priv/mms/app.db";
 constexpr const char *kDataDir = "/data/OnionHEN/home_features";
 constexpr const char *kWhTitleId = "NPXS40063";
-constexpr uintptr_t kFullAuthId = 0x4800000000010003ULL;
 constexpr size_t kMaxLogoBytes = 8u * 1024u * 1024u;
 constexpr size_t kMaxJsonBytes = 1024u * 1024u;
 constexpr time_t kNoneRetrySeconds = 7 * 24 * 3600;
@@ -188,41 +188,20 @@ bool copy_file(const std::string &src, const std::string &dst) {
   return write_file_atomic(dst, data.data(), data.size());
 }
 
-/* Process-wide authid elevation for app.db / user-data writes.  Raising the
- * authid from two threads at once nests badly with the old save/restore pair:
- * the inner scope can record the already-elevated authid as its "previous"
- * value, and when the scopes unwind the daemon is left with kFullAuthId for
- * the rest of its life.  Under that authid sceSystemServiceParamGetInt(1)
- * reports English and sceRegMgrGetStr fails, so the storefront silently turns
- * into US/en-US and the art logos switch to English.  Keep one shared depth
- * count so only the outermost scope elevates and restores. */
-std::mutex g_full_auth_mu;
-int g_full_auth_depth = 0;
-uintptr_t g_full_auth_prev = 0;
-
+/* Process-wide authid elevation for app.db / user-data writes.  This is the
+ * same authid value (0x4800000000010003) the ptrace/injection paths use, so
+ * it must share libonion_proc's single guard: keeping a second save/restore
+ * pair here let a ptrace window and an app.db write overlap, one of them
+ * recorded the already-elevated authid as its "previous" value, and the
+ * daemon stayed at 0x4800000000010003 for the rest of its life.  Under that
+ * authid sceSystemServiceParamGetInt(1) reports English and sceRegMgrGetStr
+ * fails, so the storefront query failed and art logos were skipped. */
 struct ScopedFullAuth {
   bool active = false;
-  ScopedFullAuth() {
-    std::lock_guard<std::mutex> lock(g_full_auth_mu);
-    if (g_full_auth_depth == 0) {
-      const uintptr_t prev = set_proc_authid(getpid(), kFullAuthId);
-      if (prev == 0)
-        return;
-      g_full_auth_prev = prev;
-    }
-    ++g_full_auth_depth;
-    active = true;
-  }
+  ScopedFullAuth() { active = onion_full_auth_acquire(); }
   ~ScopedFullAuth() {
-    if (!active)
-      return;
-    std::lock_guard<std::mutex> lock(g_full_auth_mu);
-    if (g_full_auth_depth > 0 && --g_full_auth_depth == 0) {
-      if (g_full_auth_prev != 0) {
-        (void)set_proc_authid(getpid(), g_full_auth_prev);
-        g_full_auth_prev = 0;
-      }
-    }
+    if (active)
+      onion_full_auth_release();
   }
   ScopedFullAuth(const ScopedFullAuth &) = delete;
   ScopedFullAuth &operator=(const ScopedFullAuth &) = delete;

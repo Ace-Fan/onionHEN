@@ -20,7 +20,7 @@ extern "C" uintptr_t set_ucred_to_ptrace(void) {
   return set_proc_authid(getpid(), PTRACE_AUTHID);
 }
 
-extern "C" bool onion_ptrace_auth_acquire(void) {
+extern "C" bool onion_full_auth_acquire(void) {
   std::lock_guard<std::mutex> lock(g_ptrace_auth_mutex);
   if (g_ptrace_auth_depth == 0) {
     const uintptr_t prev = set_ucred_to_ptrace();
@@ -34,7 +34,7 @@ extern "C" bool onion_ptrace_auth_acquire(void) {
   return true;
 }
 
-extern "C" void onion_ptrace_auth_release(void) {
+extern "C" void onion_full_auth_release(void) {
   std::lock_guard<std::mutex> lock(g_ptrace_auth_mutex);
   if (g_ptrace_auth_depth == 0)
     return;
@@ -43,6 +43,14 @@ extern "C" void onion_ptrace_auth_release(void) {
     (void)set_proc_authid(getpid(), g_saved_authid);
     g_saved_authid = 0;
   }
+}
+
+extern "C" bool onion_ptrace_auth_acquire(void) {
+  return onion_full_auth_acquire();
+}
+
+extern "C" void onion_ptrace_auth_release(void) {
+  onion_full_auth_release();
 }
 
 extern "C" uintptr_t set_proc_authid(pid_t pid, uintptr_t new_authid) {

@@ -30,6 +30,18 @@ uintptr_t set_proc_authid(pid_t pid, uintptr_t new_authid);
 bool onion_ptrace_auth_acquire(void);
 void onion_ptrace_auth_release(void);
 
+/**
+ * Shared self-elevation guard for the full/ptrace authid (0x4800000000010003).
+ * app.db writers and ptrace/injection paths both raise this process to the
+ * same authid, so they MUST share one lock and one saved previous value.
+ * Two independent save/restore pairs (home_features used to keep its own)
+ * let one thread record the other's elevated authid as the restore value,
+ * leaving the daemon stuck at 0x4800000000010003 for the rest of its life;
+ * under that authid registry queries fail and art logos cannot be synced.
+ */
+bool onion_full_auth_acquire(void);
+void onion_full_auth_release(void);
+
 #ifdef __cplusplus
 }
 #endif

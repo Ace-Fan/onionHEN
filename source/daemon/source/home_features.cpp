@@ -5,9 +5,12 @@
  *      /system_data/priv/mms/app.db for every user.  app.db stays stock (no
  *      triggers, so system migrations and rebuilds stay healthy); a vnode
  *      watch on app.db wakes the worker the moment the system rewrites it
- *      (language change, new home entry, ...) and re-applies visible=1, then
- *      asks the ShellUI toolbox to reload the home scene (NPXS40002) instead
- *      of restarting SceShellUI, so repairs never black-screen the console.
+ *      (new home entry, ...) and re-applies visible=1, then asks the ShellUI
+ *      toolbox to reload the home scene (NPXS40002) instead of restarting
+ *      SceShellUI, so repairs never black-screen the console.  A console
+ *      language change does not rewrite app.db or respawn SceShellUI, so the
+ *      worker also probes the system language parameter once per second
+ *      (single syscall) while art logos are enabled.
  *   2. Art logos: for each installed store game, fetches the official LOGO PNG
  *      from PlayStation's public catalog (m.np.playstation.com) and image host
  *      (image.api.playstation.com), writes it to /user/appmeta/<TID>/logo.png
@@ -65,6 +68,7 @@
 extern "C" {
 bool onion_full_auth_acquire(void);
 void onion_full_auth_release(void);
+void onion_auth_guard_init(void);
 int sceNetInit(void);
 int sceSystemServiceParamGetInt(int param_id, int *value);
 int sceRegMgrGetInt(long reg_id, int *value);
@@ -1726,6 +1730,16 @@ uint64_t monotonic_ms() noexcept {
 /* How often the art logo state is re-checked while enabled. */
 constexpr uint64_t kLogoPeriodicMs = 5 * 60 * 1000;
 
+/* A console language change neither rewrites app.db nor respawns SceShellUI,
+ * so the vnode / respawn events never fire for it and the old 5 minute
+ * fallback delayed the wordmark refresh by minutes.  While art logos are
+ * enabled, wake the worker once per second to read only the system language
+ * parameter (one syscall, no I/O).  Two consecutive readings must disagree
+ * with the last seen value so a transient result during a ptrace window
+ * cannot trigger a refresh.  Database checks stay event-driven. */
+constexpr uint64_t kLocalePollMs = 1000;
+constexpr uint32_t kLocaleConfirmPolls = 2;
+
 /* Ask the injected ShellUI toolbox to reload the home scene
  * (NPXS40002 ReloadApp).  The reload re-reads app.db, so a Welcome Hub
  * visibility change shows up without killing SceShellUI: no black screen and
@@ -1805,6 +1819,8 @@ void *worker_main(void *) {
   uint64_t last_logo_sync_ms = 0;
   StoreLocale last_loc;
   bool last_loc_valid = false;
+  int lang_seen = -1;
+  uint32_t lang_diff_polls = 0;
   for (;;) {
     bool do_welcome = false;
     bool do_restart = false;
@@ -1812,12 +1828,14 @@ void *worker_main(void *) {
     bool do_check = false;
     bool tick = false;
     bool watchdog_repair = false;
+    bool poll_locale = false;
     pthread_mutex_lock(&g_worker.mu);
     if (!g_worker.stop && !g_worker.pending_welcome &&
         !g_worker.pending_logo && !g_worker.pending_check) {
       /* Event-driven: wait for a settings change, an app.db vnode event or a
-       * ShellUI respawn.  The timeout is only the 5 minute fallback (periodic
-       * art-logo refresh / last-resort welcome-hub self-heal). */
+       * ShellUI respawn.  The timeout is sliced to kLocalePollMs for the
+       * cheap language probe; the full periodic fallback (art-logo refresh /
+       * last-resort welcome-hub self-heal) still runs every 5 minutes. */
       uint64_t wait_ms = kLogoPeriodicMs;
       if (last_logo_sync_ms != 0) {
         const uint64_t now_ms = monotonic_ms();
@@ -1825,12 +1843,19 @@ void *worker_main(void *) {
             now_ms - last_logo_sync_ms < kLogoPeriodicMs)
           wait_ms = kLogoPeriodicMs - (now_ms - last_logo_sync_ms);
       }
+      if (wait_ms > kLocalePollMs)
+        wait_ms = kLocalePollMs;
       struct timespec ts {};
       clock_gettime(CLOCK_REALTIME, &ts);
       ts.tv_sec += static_cast<time_t>((wait_ms + 999) / 1000);
       const int rc = pthread_cond_timedwait(&g_worker.cv, &g_worker.mu, &ts);
-      if (rc == ETIMEDOUT)
-        tick = true;
+      if (rc == ETIMEDOUT) {
+        poll_locale = true;
+        const uint64_t now_ms = monotonic_ms();
+        if (last_logo_sync_ms == 0 ||
+            now_ms - last_logo_sync_ms >= kLogoPeriodicMs)
+          tick = true;
+      }
     }
     if (g_worker.stop) {
       pthread_mutex_unlock(&g_worker.mu);
@@ -1868,6 +1893,27 @@ void *worker_main(void *) {
       }
       usleep(1000 * 1000);
       continue;
+    }
+
+    if (poll_locale && s.art_logo_enabled && !do_logo) {
+      int lang_now = -1;
+      if (sceSystemServiceParamGetInt(1, &lang_now) == 0 && lang_now >= 0) {
+        if (lang_seen < 0) {
+          lang_seen = lang_now;
+          lang_diff_polls = 0;
+        } else if (lang_now != lang_seen) {
+          if (++lang_diff_polls >= kLocaleConfirmPolls) {
+            LOG_INFO("home_features: system language changed %d -> %d; "
+                     "checking art logos",
+                     lang_seen, lang_now);
+            lang_seen = lang_now;
+            lang_diff_polls = 0;
+            do_check = true;
+          }
+        } else {
+          lang_diff_polls = 0;
+        }
+      }
     }
 
     const bool check_now = do_check || tick;
@@ -2038,6 +2084,10 @@ int art_logo_sync(bool enabled) {
 }
 
 bool start() noexcept {
+  /* Record the daemon's native authid before any elevation happens so the
+   * shared guard can heal a lost restore instead of treating the elevated
+   * value as the baseline. */
+  onion_auth_guard_init();
   pthread_mutex_lock(&g_worker.mu);
   if (g_worker.started) {
     pthread_mutex_unlock(&g_worker.mu);
@@ -2054,8 +2104,9 @@ bool start() noexcept {
   }
   g_worker.started = true;
   pthread_mutex_unlock(&g_worker.mu);
-  /* Watch app.db so a system rewrite (language change, new home entry, ...)
-   * wakes the worker immediately instead of waiting for a periodic poll.  The
+  /* Watch app.db so a system rewrite (new home entry, ...) wakes the worker
+   * immediately instead of waiting for a periodic poll (language changes are
+   * picked up by the lightweight system-language probe in worker_main).  The
    * reactor auto-reopens the watch if the database file is recreated. */
   const bool db_watch =
       onion::daemon::housekeeping::reactor().set_vnode_watch(

@@ -42,6 +42,9 @@ void onion_ptrace_auth_release(void);
 bool onion_full_auth_acquire(void);
 void onion_full_auth_release(void);
 
+/** Record the daemon's native authid while it is known to be unelevated. */
+void onion_auth_guard_init(void);
+
 #ifdef __cplusplus
 }
 #endif

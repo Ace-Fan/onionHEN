@@ -357,6 +357,8 @@ void OnRender_Hook(MonoObject *instance) {
 
   /* Steady-state UI thread HomeUI reload (e.g. display-TID toggle). */
   (void)shellui_poll_home_reload();
+  /* Daemon-requested home scene refresh (Welcome Hub visibility applied). */
+  shellui_poll_daemon_home_reload();
 
   if (!g_overlay.inited) {
     if (g_overlay.frames_until_init > 0) {

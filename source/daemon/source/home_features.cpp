@@ -2,8 +2,11 @@
  *
  * Home screen features driven by Toolbox toggles:
  *   1. Welcome Hub (NPXS40063): switches the hidden home-screen app visible in
- *      /system_data/priv/mms/app.db for every user, with keep-visible triggers
- *      so the console cannot re-hide it. Restarts SceShellUI to refresh.
+ *      /system_data/priv/mms/app.db for every user.  app.db stays stock (no
+ *      triggers, so system migrations and rebuilds stay healthy); a 5 s
+ *      watchdog re-applies visible=1 whenever the system re-hides the row and
+ *      asks the ShellUI toolbox to reload the home scene (NPXS40002) instead
+ *      of restarting SceShellUI, so repairs never black-screen the console.
  *   2. Art logos: for each installed store game, fetches the official LOGO PNG
  *      from PlayStation's public catalog (m.np.playstation.com) and image host
  *      (image.api.playstation.com), writes it to /user/appmeta/<TID>/logo.png
@@ -24,6 +27,7 @@
 #include <onion/platform.h>
 #include <onion/proc_query.h>
 #include <onion/settings.hpp>
+#include <onion/system_tmp.h>
 
 #include <curl/curl.h>
 #include <cJSON.hpp>
@@ -1610,6 +1614,64 @@ uint64_t monotonic_ms() noexcept {
 /* How often the art logo state is re-checked while enabled. */
 constexpr uint64_t kLogoPeriodicMs = 5 * 60 * 1000;
 
+/* Ask the injected ShellUI toolbox to reload the home scene
+ * (NPXS40002 ReloadApp).  The reload re-reads app.db, so a Welcome Hub
+ * visibility change shows up without killing SceShellUI: no black screen and
+ * the toolbox stays injected.  Signal is a monotonic counter in a tiny
+ * /system_tmp file polled by ShellUI's render tick. */
+bool request_shellui_home_reload() {
+  const std::string path = ONION_SYSTEM_TMP_HOME_RELOAD_REQ;
+  mkdir_p(ONION_SYSTEM_TMP_ROOT);
+  unsigned long long seq = 0;
+  std::string cur;
+  if (read_file(path, cur, 60)) {
+    char *end = nullptr;
+    const unsigned long long v = strtoull(cur.c_str(), &end, 10);
+    if (end != cur.c_str())
+      seq = v;
+  }
+  const std::string next = std::to_string(seq + 1) + "\n";
+  if (!write_file_atomic(path, next.data(), next.size())) {
+    LOG_WARN("home_features: cannot write %s", path.c_str());
+    return false;
+  }
+  LOG_DEBUG("home_features: ShellUI home reload requested (seq=%llu)",
+            seq + 1);
+  return true;
+}
+
+/* How long to wait after asking ShellUI to reload the home scene before
+ * checking whether the system immediately re-hid the welcome hub again. */
+constexpr uint32_t kSoftReloadVerifyMs = 2500;
+
+/* Kill SceShellUI and wait for the system to respawn it, then re-activate the
+ * toolbox.  Last-resort refresh: costs a multi-second black screen. */
+void restart_shellui_for_toolbox() {
+  /* Give the toolbox/settings reply time to finish before ShellUI dies. */
+  usleep(1200 * 1000);
+  const int pid = get_shellui_pid();
+  if (pid <= 1)
+    return;
+  LOG_INFO("home_features: restarting SceShellUI pid=%d", pid);
+  force_kill_proc(pid);
+  /* The system respawns SceShellUI, but the SysCore EXEC event does not
+   * reliably reach the toolbox recovery path (e.g. the new PID's exec
+   * identity is not recognised).  Wait for the replacement and ask for
+   * toolbox recovery explicitly; the recovery scheduler dedups with any
+   * SysCore-triggered job for the same PID. */
+  const int new_pid = wait_for_shellui_respawn(pid, 30000);
+  if (new_pid > 1) {
+    LOG_INFO("home_features: SceShellUI respawned pid=%d (old=%d); "
+             "requesting toolbox recovery",
+             new_pid, pid);
+    toolbox_on_shellui_respawn(new_pid);
+  } else if (!g_stopping.load()) {
+    LOG_WARN("home_features: SceShellUI did not respawn within 30s "
+             "(old pid=%d)",
+             pid);
+  }
+}
+
 void *worker_main(void *) {
   uint64_t last_logo_sync_ms = 0;
   for (;;) {
@@ -1617,6 +1679,7 @@ void *worker_main(void *) {
     bool do_restart = false;
     bool do_logo = false;
     bool tick = false;
+    bool watchdog_repair = false;
     pthread_mutex_lock(&g_worker.mu);
     if (!g_worker.stop && !g_worker.pending_welcome && !g_worker.pending_logo) {
       struct timespec ts {};
@@ -1669,6 +1732,7 @@ void *worker_main(void *) {
         LOG_INFO("home_features: welcome hub hidden by the system; repairing");
         do_welcome = true;
         do_restart = true;
+        watchdog_repair = true;
       }
     }
 
@@ -1689,42 +1753,47 @@ void *worker_main(void *) {
       if (ok) {
         LOG_INFO("home_features: welcome hub %s (changed=%d)",
                  s.welcome_hub_enabled ? "enabled" : "disabled", changed);
-        if (changed) {
+        const bool user_change = do_restart && !watchdog_repair;
+        if (changed && user_change) {
           onion_notify(true, s.welcome_hub_enabled
                                 ? "notify.welcome_hub.enabled"
                                 : "notify.welcome_hub.disabled");
         }
-        if (changed && do_restart) {
-          /* A system-triggered reset (e.g. after a language change) rebuilds
-           * app.db and wipes logoImageInfo together with the hub visibility.
-           * Re-apply the art logos right away instead of waiting for the next
-           * periodic (5 min) sync, otherwise the old-language wordmark stays
-           * on screen for minutes. */
-          if (s.art_logo_enabled)
+        if (changed) {
+          /* A system-triggered reset (e.g. after a language change, or when
+           * another app is registered on the home screen, as DoggoPan does on
+           * every launch) rewrites app.db icon rows and wipes logoImageInfo
+           * together with the hub visibility.  Re-apply the art logos right
+           * away instead of waiting for the next periodic (5 min) sync,
+           * otherwise the old-language wordmark stays on screen for minutes. */
+          if (user_change && s.art_logo_enabled)
             tick_logo_soon = true;
-          /* Give the toolbox/settings reply time to finish before ShellUI dies. */
-          usleep(1200 * 1000);
-          const int pid = get_shellui_pid();
-          if (pid > 1) {
-            LOG_INFO("home_features: restarting SceShellUI pid=%d", pid);
-            force_kill_proc(pid);
-            /* The system respawns SceShellUI, but the SysCore EXEC event does
-             * not reliably reach the toolbox recovery path (e.g. the new PID's
-             * exec identity is not recognised).  Wait for the replacement and
-             * ask for toolbox recovery explicitly; the recovery scheduler
-             * dedups with any SysCore-triggered job for the same PID. */
-            const int new_pid = wait_for_shellui_respawn(pid, 30000);
-            if (new_pid > 1) {
-              LOG_INFO("home_features: SceShellUI respawned pid=%d (old=%d); "
-                       "requesting toolbox recovery",
-                       new_pid, pid);
-              toolbox_on_shellui_respawn(new_pid);
-            } else if (!g_stopping.load()) {
-              LOG_WARN("home_features: SceShellUI did not respawn within 30s "
-                       "(old pid=%d)",
-                       pid);
+          /* Soft refresh first: the injected ShellUI toolbox reloads the home
+           * scene (NPXS40002) and re-reads app.db, so the change shows up
+           * without killing SceShellUI (no black screen, no toolbox loss).
+           * The hub row is re-hidden every time the system rewrites the home
+           * content, so a kill per repair would black-screen the console on
+           * each such event (e.g. loading DoggoPan).  If the system re-hides
+           * the row again right after the reload, fall back to a restart. */
+          bool soft_ok = false;
+          if (do_restart && request_shellui_home_reload()) {
+            usleep(kSoftReloadVerifyMs * 1000);
+            bool still_hidden = true;
+            {
+              std::lock_guard<std::mutex> lock(g_db_mu);
+              still_hidden = welcome_hub_needs_repair_locked();
+            }
+            if (!still_hidden) {
+              soft_ok = true;
+              LOG_INFO("home_features: home scene reloaded by toolbox; "
+                       "SceShellUI restart skipped");
+            } else {
+              LOG_WARN("home_features: welcome hub hidden again right after "
+                       "soft reload; falling back to SceShellUI restart");
             }
           }
+          if (!soft_ok && do_restart)
+            restart_shellui_for_toolbox();
         }
       } else {
         LOG_ERROR("home_features: welcome hub apply failed");

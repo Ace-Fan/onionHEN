@@ -33,6 +33,11 @@
 #define ONION_SYSTEM_TMP_FPS_SAMPLE ONION_SYSTEM_TMP_ROOT "/fps_sample"
 #define ONION_SYSTEM_TMP_SETTINGS_SNAPSHOT                                 \
   ONION_SYSTEM_TMP_ROOT "/settings_snapshot"
+/* Monotonic counter bumped by the daemon when SceShellUI should reload the
+ * home scene (NPXS40002 ReloadApp).  Lets home-screen data changes (Welcome
+ * Hub visibility, art logos) reach the UI without killing SceShellUI. */
+#define ONION_SYSTEM_TMP_HOME_RELOAD_REQ                                    \
+  ONION_SYSTEM_TMP_ROOT "/home_reload_req"
 #define ONION_SYSTEM_TMP_RUNTIME_BIN_MANIFEST                              \
   ONION_SYSTEM_TMP_ROOT "/runtime_bins.manifest"
 #define ONION_SYSTEM_TMP_SHELLUI_INSTANCE_LOCK                             \

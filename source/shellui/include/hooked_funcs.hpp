@@ -90,6 +90,10 @@ void shellui_request_home_reload(void);
 bool shellui_has_pending_home_reload(void);
 /** Drain the one-shot Home reload; returns true if ReloadApp was invoked. */
 bool shellui_poll_home_reload(void);
+/** Poll the daemon's home-reload request counter (/system_tmp) and queue a
+ * HomeUI reload when it advances (Welcome Hub visibility applied without a
+ * SceShellUI restart).  Cheap: throttled to ~2 Hz from the render tick. */
+void shellui_poll_daemon_home_reload(void);
 /** Drive deferred main-thread startup init and staggered RNPS reloads from OnRender. */
 void shellui_startup_on_render_tick(void);
 

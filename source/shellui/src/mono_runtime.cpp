@@ -7,9 +7,12 @@
 #include "external_symbols.hpp"
 #include "defs.h"
 #include "ipc.hpp" // shellui_log
+#include <onion/system_tmp.h>
 #include <atomic>
+#include <cstdlib>
 #include <string>
 #include <cstring>
+#include <fcntl.h>
 #include <mutex>
 #include <unistd.h>
 
@@ -422,4 +425,40 @@ bool shellui_poll_home_reload(void) {
   LOG_DEBUG("applying NPXS40002 home reload on UI thread");
   ReloadRNPSApp("NPXS40002");
   return true;
+}
+
+void shellui_poll_daemon_home_reload(void) {
+  /* Called from the 60 Hz render tick; reading the tiny counter file every
+   * frame is wasteful, so sample it ~2 Hz. */
+  static uint32_t s_tick = 0;
+  static uint32_t s_seen = 0;
+  if ((++s_tick % 30u) != 0u) {
+    return;
+  }
+  const int fd = open(ONION_SYSTEM_TMP_HOME_RELOAD_REQ, O_RDONLY);
+  if (fd < 0) {
+    return;
+  }
+  char buf[32] = {};
+  const ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0) {
+    return;
+  }
+  const uint32_t seq = static_cast<uint32_t>(strtoul(buf, nullptr, 10));
+  if (seq == 0u) {
+    return;
+  }
+  if (s_seen == 0u) {
+    /* First observation after ShellUI (re)start: adopt the counter.  The
+     * freshly loaded home scene already reflects the current app.db. */
+    s_seen = seq;
+    return;
+  }
+  if (seq == s_seen) {
+    return;
+  }
+  s_seen = seq;
+  LOG_DEBUG("daemon home reload request seq=%u", seq);
+  shellui_request_home_reload();
 }

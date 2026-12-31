@@ -1366,6 +1366,7 @@ bool is_store_title(const std::string &tid, long concept_id) {
 }
 
 int restore_all_logos() {
+  ScopedFullAuth auth;
   int restored = 0;
   DIR *dir = opendir(orig_dir().c_str());
   if (!dir)
@@ -1482,6 +1483,11 @@ int apply_logos(const StoreLocale &loc) {
   };
   std::vector<Row> rows;
   {
+    /* app.db lives under /system_data/priv/mms: elevate only for this short
+     * read, never across the store/DNS/HTTP phase below.  Holding the shared
+     * full-auth guard during network I/O also blocks ptrace toolbox injection
+     * (same guard) for as long as a request hangs. */
+    ScopedFullAuth auth;
     sqlite3 *db = nullptr;
     if (sqlite3_open_v2(kAppDb, &db, SQLITE_OPEN_READWRITE, nullptr) !=
         SQLITE_OK) {
@@ -1633,51 +1639,56 @@ int apply_logos(const StoreLocale &loc) {
   for (Job &j : jobs) {
     if (!j.ready)
       continue;
-    if (!j.ours) {
-      if (!write_file_atomic(j.orig_path, j.orig_info.data(),
-                             j.orig_info.size())) {
-        LOG_ERROR("home_features: cannot record original logo info for %s",
-                  j.row->tid.c_str());
+    /* Only the local user-data/app.db phase needs the full authid; the
+     * downloads above already completed without holding the guard. */
+    {
+      ScopedFullAuth auth;
+      if (!j.ours) {
+        if (!write_file_atomic(j.orig_path, j.orig_info.data(),
+                               j.orig_info.size())) {
+          LOG_ERROR("home_features: cannot record original logo info for %s",
+                    j.row->tid.c_str());
+          continue;
+        }
+        const std::string bak = j.target + ".onionbak";
+        if (file_exists(j.target) && !file_exists(bak))
+          (void)rename(j.target.c_str(), bak.c_str());
+      }
+      if (!write_file_atomic(j.target, j.png.data(), j.png.size())) {
+        LOG_ERROR("home_features: cannot write %s", j.target.c_str());
         continue;
       }
-      const std::string bak = j.target + ".onionbak";
-      if (file_exists(j.target) && !file_exists(bak))
-        (void)rename(j.target.c_str(), bak.c_str());
-    }
-    if (!write_file_atomic(j.target, j.png.data(), j.png.size())) {
-      LOG_ERROR("home_features: cannot write %s", j.target.c_str());
-      continue;
-    }
-    (void)write_file_atomic(j.url_path, j.url.data(), j.url.size());
-    const std::string value =
-        j.target + "?ts=" +
-        std::to_string(static_cast<long long>(time(nullptr)));
-    bool updated = false;
-    sqlite3 *db = nullptr;
-    if (sqlite3_open_v2(kAppDb, &db, SQLITE_OPEN_READWRITE, nullptr) ==
-        SQLITE_OK) {
-      sqlite3_busy_timeout(db, 5000);
-      sqlite3_stmt *st = nullptr;
-      if (sqlite3_prepare_v2(
-              db,
-              "UPDATE tbl_conceptmetadata SET logoImageInfo=?1 WHERE "
-              "localConceptId=?2",
-              -1, &st, nullptr) == SQLITE_OK) {
-        sqlite3_bind_text(st, 1, value.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 2, j.row->local_cid.c_str(), -1,
-                          SQLITE_TRANSIENT);
-        updated = sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(db) > 0;
+      (void)write_file_atomic(j.url_path, j.url.data(), j.url.size());
+      const std::string value =
+          j.target + "?ts=" +
+          std::to_string(static_cast<long long>(time(nullptr)));
+      bool updated = false;
+      sqlite3 *db = nullptr;
+      if (sqlite3_open_v2(kAppDb, &db, SQLITE_OPEN_READWRITE, nullptr) ==
+          SQLITE_OK) {
+        sqlite3_busy_timeout(db, 5000);
+        sqlite3_stmt *st = nullptr;
+        if (sqlite3_prepare_v2(
+                db,
+                "UPDATE tbl_conceptmetadata SET logoImageInfo=?1 WHERE "
+                "localConceptId=?2",
+                -1, &st, nullptr) == SQLITE_OK) {
+          sqlite3_bind_text(st, 1, value.c_str(), -1, SQLITE_TRANSIENT);
+          sqlite3_bind_text(st, 2, j.row->local_cid.c_str(), -1,
+                            SQLITE_TRANSIENT);
+          updated = sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(db) > 0;
+        }
+        sqlite3_finalize(st);
+        sqlite3_close(db);
       }
-      sqlite3_finalize(st);
-      sqlite3_close(db);
-    }
-    if (updated) {
-      ++applied;
-      LOG_INFO("home_features: art logo applied for %s (%s)",
-               j.row->tid.c_str(), j.url.c_str());
-    } else {
-      LOG_WARN("home_features: logo db update failed for %s",
-               j.row->tid.c_str());
+      if (updated) {
+        ++applied;
+        LOG_INFO("home_features: art logo applied for %s (%s)",
+                 j.row->tid.c_str(), j.url.c_str());
+      } else {
+        LOG_WARN("home_features: logo db update failed for %s",
+                 j.row->tid.c_str());
+      }
     }
   }
   return applied;
@@ -2044,7 +2055,6 @@ void *worker_main(void *) {
       }
       {
         std::lock_guard<std::mutex> lock(g_db_mu);
-        ScopedFullAuth logo_auth;
         if (s.art_logo_enabled && have_loc) {
           n = apply_logos(loc);
           LOG_DEBUG("home_features: art logo sync applied %d", n);

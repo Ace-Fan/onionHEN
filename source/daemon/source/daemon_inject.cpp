@@ -134,8 +134,15 @@ constexpr uint32_t kRestWedgeRespawnCooldownMs = 2000;
  * in that exact window races the kernel-side patcher on the same text pages
  * and shows up as transient pt_mmap failures at boot.  Let the patch settle
  * before the probe/full injection on non-rest launches.
+ *
+ * A freshly spawned ShellUI also needs time to finish its own Mono/PUI
+ * startup: injecting ~1.5 s after exec made the toolbox hook installer run
+ * inside ShellUI's first startup frames and occasionally crashed ShellUI
+ * (system error CE-108262-9 "Something went wrong with the system software"
+ * right after OnionHEN loaded).  Wait ~4.5 s so the runtime is idle before
+ * patching its code; a rest-mode resume still uses the configured delay.
  */
-constexpr uint32_t kShellUiExecSettleMs = 1500;
+constexpr uint32_t kShellUiExecSettleMs = 4500;
 constexpr uint32_t kShellUiSettleStepMs = 250;
 
 bool toolbox_sprx_loaded(pid_t pid, const char *name) {

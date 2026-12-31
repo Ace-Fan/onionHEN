@@ -7,6 +7,7 @@
 #include "daemon_ops.hpp"
 #include "daemon_power_state.hpp"
 #include "globalconf.hpp"
+#include "home_features.hpp"
 #include "toolbox_injection.hpp"
 #include <onion/elfldr.h>
 #include <onion/platform.h>
@@ -716,6 +717,9 @@ void start_shellui_recovery(pid_t exec_pid, bool is_rest_resume) {
 } // namespace
 
 void toolbox_on_new_shellui(pid_t pid) {
+  /* A new SceShellUI image usually follows a language/region change: let the
+   * home-features worker re-check the storefront and app.db right away. */
+  onion::daemon::home_features::notify_system_event();
   /* NOTE_EXEC denotes a new image, even when the kernel reuses the PID. */
   onion_ready_clear(ONION_READY_TOOLBOX);
   const DaemonPowerState power = daemon_power_state_get();
@@ -736,6 +740,7 @@ void toolbox_on_new_shellui(pid_t pid) {
 }
 
 void toolbox_on_shellui_respawn(pid_t pid) {
+  onion::daemon::home_features::notify_system_event();
   if (pid <= 1)
     return;
   if (toolbox_already_ready(pid)) {
@@ -763,6 +768,7 @@ void toolbox_on_shellui_respawn(pid_t pid) {
 }
 
 void toolbox_on_resume() {
+  onion::daemon::home_features::notify_system_event();
   const DaemonPowerState power = daemon_power_state_get();
   if (daemon_power_state_is_sleeping(power) ||
       daemon_power_state_in_standby_cycle()) {

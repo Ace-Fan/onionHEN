@@ -24,6 +24,13 @@ void stop() noexcept;
 void notify_settings(const onion::Settings &previous,
                      const onion::Settings &next, bool was_loaded) noexcept;
 
+/**
+ * Wake the worker to re-check locale and Welcome Hub state after an external
+ * event (SceShellUI respawned, console resumed).  Event-driven counterpart
+ * to the app.db vnode watch; never blocks on I/O.
+ */
+void notify_system_event() noexcept;
+
 /** Synchronous helpers (exposed for tests/future IPC). */
 bool welcome_hub_apply(bool enabled, bool *changed);
 int art_logo_sync(bool enabled);

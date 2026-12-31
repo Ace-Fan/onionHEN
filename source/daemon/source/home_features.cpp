@@ -3,8 +3,9 @@
  * Home screen features driven by Toolbox toggles:
  *   1. Welcome Hub (NPXS40063): switches the hidden home-screen app visible in
  *      /system_data/priv/mms/app.db for every user.  app.db stays stock (no
- *      triggers, so system migrations and rebuilds stay healthy); a 5 s
- *      watchdog re-applies visible=1 whenever the system re-hides the row and
+ *      triggers, so system migrations and rebuilds stay healthy); a vnode
+ *      watch on app.db wakes the worker the moment the system rewrites it
+ *      (language change, new home entry, ...) and re-applies visible=1, then
  *      asks the ShellUI toolbox to reload the home scene (NPXS40002) instead
  *      of restarting SceShellUI, so repairs never black-screen the console.
  *   2. Art logos: for each installed store game, fetches the official LOGO PNG
@@ -18,6 +19,7 @@
  */
 
 #include "home_features.hpp"
+#include "daemon_housekeeping.hpp"
 #include "daemon_ops.hpp"
 #include "daemon_power_state.hpp"
 #include "globalconf.hpp"
@@ -1647,6 +1649,7 @@ struct WorkerState {
   bool pending_welcome = false;
   bool pending_restart = false;
   bool pending_logo = false;
+  bool pending_check = false;
 };
 
 WorkerState g_worker;
@@ -1710,6 +1713,23 @@ bool request_shellui_home_reload() {
  * checking whether the system immediately re-hid the welcome hub again. */
 constexpr uint32_t kSoftReloadVerifyMs = 2500;
 
+/* Wake the worker for an event-driven re-check (app.db changed, ShellUI
+ * respawned, console resumed).  Safe from any thread; never touches I/O. */
+void wake_worker_check() noexcept {
+  pthread_mutex_lock(&g_worker.mu);
+  g_worker.pending_check = true;
+  pthread_cond_broadcast(&g_worker.cv);
+  pthread_mutex_unlock(&g_worker.mu);
+}
+
+/* Runs on the housekeeping kqueue thread when app.db is written: debounce a
+ * burst of SQLite writes, then wake the worker to inspect the database. */
+void on_app_db_vnode(uintptr_t, uint32_t, void *) noexcept {
+  (void)onion::daemon::housekeeping::reactor().set_oneshot_timer(
+      onion::daemon::housekeeping::kTimerHomeDbDebounce, 250,
+      [](uintptr_t, void *) { wake_worker_check(); }, nullptr);
+}
+
 /* Kill SceShellUI and wait for the system to respawn it, then re-activate the
  * toolbox.  Last-resort refresh: costs a multi-second black screen. */
 void restart_shellui_for_toolbox() {
@@ -1746,13 +1766,25 @@ void *worker_main(void *) {
     bool do_welcome = false;
     bool do_restart = false;
     bool do_logo = false;
+    bool do_check = false;
     bool tick = false;
     bool watchdog_repair = false;
     pthread_mutex_lock(&g_worker.mu);
-    if (!g_worker.stop && !g_worker.pending_welcome && !g_worker.pending_logo) {
+    if (!g_worker.stop && !g_worker.pending_welcome &&
+        !g_worker.pending_logo && !g_worker.pending_check) {
+      /* Event-driven: wait for a settings change, an app.db vnode event or a
+       * ShellUI respawn.  The timeout is only the 5 minute fallback (periodic
+       * art-logo refresh / last-resort welcome-hub self-heal). */
+      uint64_t wait_ms = kLogoPeriodicMs;
+      if (last_logo_sync_ms != 0) {
+        const uint64_t now_ms = monotonic_ms();
+        if (now_ms > last_logo_sync_ms &&
+            now_ms - last_logo_sync_ms < kLogoPeriodicMs)
+          wait_ms = kLogoPeriodicMs - (now_ms - last_logo_sync_ms);
+      }
       struct timespec ts {};
       clock_gettime(CLOCK_REALTIME, &ts);
-      ts.tv_sec += 5;
+      ts.tv_sec += static_cast<time_t>((wait_ms + 999) / 1000);
       const int rc = pthread_cond_timedwait(&g_worker.cv, &g_worker.mu, &ts);
       if (rc == ETIMEDOUT)
         tick = true;
@@ -1764,10 +1796,13 @@ void *worker_main(void *) {
     do_welcome = g_worker.pending_welcome;
     do_restart = g_worker.pending_restart;
     do_logo = g_worker.pending_logo;
-    const bool explicit_work = do_welcome || do_logo || do_restart;
+    do_check = g_worker.pending_check;
+    const bool explicit_work =
+        do_welcome || do_logo || do_restart || do_check;
     g_worker.pending_welcome = false;
     g_worker.pending_restart = false;
     g_worker.pending_logo = false;
+    g_worker.pending_check = false;
     pthread_mutex_unlock(&g_worker.mu);
 
     const onion::Settings s = g_settings.snapshot();
@@ -1784,13 +1819,16 @@ void *worker_main(void *) {
           g_worker.pending_restart = true;
         if (do_logo)
           g_worker.pending_logo = true;
+        if (do_check)
+          g_worker.pending_check = true;
         pthread_mutex_unlock(&g_worker.mu);
       }
       usleep(1000 * 1000);
       continue;
     }
 
-    if (!do_welcome && tick && s.welcome_hub_enabled) {
+    const bool check_now = do_check || tick;
+    if (!do_welcome && check_now && s.welcome_hub_enabled) {
       bool need = false;
       {
         std::lock_guard<std::mutex> lock(g_db_mu);
@@ -1804,7 +1842,7 @@ void *worker_main(void *) {
       }
     }
 
-    if (!do_logo && tick && s.art_logo_enabled) {
+    if (!do_logo && check_now && s.art_logo_enabled) {
       const StoreLocale cur = resolve_store_locale();
       if (last_loc_valid && (cur.country != last_loc.country ||
                              cur.language != last_loc.language)) {
@@ -1813,7 +1851,7 @@ void *worker_main(void *) {
                  last_loc.country.c_str(), last_loc.language.c_str(),
                  cur.country.c_str(), cur.language.c_str());
         do_logo = true;
-      } else {
+      } else if (tick) {
         const uint64_t now_ms = monotonic_ms();
         if (now_ms - last_logo_sync_ms >= kLogoPeriodicMs)
           do_logo = true;
@@ -1948,6 +1986,17 @@ bool start() noexcept {
   }
   g_worker.started = true;
   pthread_mutex_unlock(&g_worker.mu);
+  /* Watch app.db so a system rewrite (language change, new home entry, ...)
+   * wakes the worker immediately instead of waiting for a periodic poll.  The
+   * reactor auto-reopens the watch if the database file is recreated. */
+  const bool db_watch =
+      onion::daemon::housekeeping::reactor().set_vnode_watch(
+          onion::daemon::housekeeping::kVnodeAppDb, kAppDb,
+          /*is_directory=*/false,
+          onion::lifecycle::KqueueReactor::kDefaultVnodeFlags, on_app_db_vnode,
+          nullptr, /*ensure_dir=*/false, /*auto_reopen_ms=*/1000);
+  LOG_INFO("home_features: app.db vnode watch %s",
+           db_watch ? "active" : "unavailable");
   return true;
 }
 
@@ -1964,7 +2013,13 @@ void stop() noexcept {
   g_worker.started = false;
   pthread_mutex_unlock(&g_worker.mu);
   (void)pthread_join(th, nullptr);
+  onion::daemon::housekeeping::reactor().remove_vnode_watch(
+      onion::daemon::housekeeping::kVnodeAppDb);
+  onion::daemon::housekeeping::reactor().cancel_timer(
+      onion::daemon::housekeeping::kTimerHomeDbDebounce);
 }
+
+void notify_system_event() noexcept { wake_worker_check(); }
 
 void notify_settings(const onion::Settings &previous,
                      const onion::Settings &next, bool was_loaded) noexcept {

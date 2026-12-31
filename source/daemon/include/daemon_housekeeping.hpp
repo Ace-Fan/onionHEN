@@ -21,11 +21,13 @@ enum TimerId : uintptr_t {
   kTimerPluginDirDebounce = 10,
   kTimerPluginDirFallback = 11,
   kTimerConfigDirDebounce = 12,
+  kTimerHomeDbDebounce = 13,
 };
 
 enum VnodeWatchId : uintptr_t {
   kVnodePluginDir = 1,
   kVnodeConfigDir = 2,
+  kVnodeAppDb = 3,
 };
 
 /** Start the shared housekeeping KqueueReactor and attach all subsystems. */

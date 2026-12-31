@@ -23,6 +23,8 @@
 #include <cstdlib>
 #include <mutex>
 #include <pthread.h>
+#include <sys/sysctl.h>
+#include <sys/user.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -135,15 +137,68 @@ constexpr uint32_t kRestWedgeRespawnCooldownMs = 2000;
  * and shows up as transient pt_mmap failures at boot.  Let the patch settle
  * before the probe/full injection on non-rest launches.
  *
- * A freshly spawned ShellUI also needs time to finish its own Mono/PUI
- * startup: injecting ~1.5 s after exec made the toolbox hook installer run
- * inside ShellUI's first startup frames and occasionally crashed ShellUI
- * (system error CE-108262-9 "Something went wrong with the system software"
- * right after OnionHEN loaded).  Wait ~4.5 s so the runtime is idle before
- * patching its code; a rest-mode resume still uses the configured delay.
+ * After that settle, a freshly spawned ShellUI still performs its own
+ * startup burst (Mono/PUI boot, HomeUI RNPS bundle decryption).  Installing
+ * the toolbox detours - in particular the first SPRX-text detour (ioctl) -
+ * while that burst is running occasionally crashed ShellUI (system error
+ * CE-108262-9 right after OnionHEN loaded).  A fixed 4.5 s wait made the
+ * toolbox icon appear late on every boot, and still broke whenever the boot
+ * was slower than usual.
+ *
+ * Measure the ShellUI process CPU time instead: the startup burst shows up
+ * as a clear step above the early baseline idle load (e.g. ~22 ms/100 ms
+ * baseline vs. 35-63 ms/100 ms during the burst on 14.42).  Wait at least
+ * kShellUiMinSettleMs for kstuff, then inject as soon as the burst has been
+ * seen and CPU time has stayed back near the baseline for a short quiet
+ * window.  If no burst is observed, fall back to the old kShellUiExecSettleMs
+ * bound so behavior never regresses.
  */
 constexpr uint32_t kShellUiExecSettleMs = 4500;
-constexpr uint32_t kShellUiSettleStepMs = 250;
+constexpr uint32_t kShellUiMinSettleMs = 1500;
+constexpr uint32_t kShellUiSettleStepMs = 100;
+constexpr int kShellUiBaselineSamples = 10;
+constexpr int kShellUiBurstSamples = 3;
+constexpr int kShellUiQuietSamples = 4;
+
+struct ShellUiCpuSample {
+  uint64_t runtime_us = 0;
+  int threads = 0;
+};
+
+bool sample_shellui_cpu(pid_t pid, ShellUiCpuSample &out) {
+  if (pid <= 1)
+    return false;
+  alignas(16) unsigned char buf[2048];
+  size_t size = sizeof(buf);
+  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(pid)};
+  if (sysctl(mib, 4, buf, &size, nullptr, 0) != 0 ||
+      size < sizeof(struct kinfo_proc))
+    return false;
+  const auto *ki = reinterpret_cast<const struct kinfo_proc *>(buf);
+  out.runtime_us = ki->ki_runtime;
+  out.threads = ki->ki_numthreads;
+  return true;
+}
+
+uint64_t median_u64(const uint64_t *values, int count) {
+  if (!values || count <= 0)
+    return 0;
+  uint64_t sorted[16];
+  if (count > static_cast<int>(sizeof(sorted) / sizeof(sorted[0])))
+    count = static_cast<int>(sizeof(sorted) / sizeof(sorted[0]));
+  for (int i = 0; i < count; ++i)
+    sorted[i] = values[i];
+  for (int i = 1; i < count; ++i) {
+    const uint64_t v = sorted[i];
+    int j = i - 1;
+    while (j >= 0 && sorted[j] > v) {
+      sorted[j + 1] = sorted[j];
+      --j;
+    }
+    sorted[j + 1] = v;
+  }
+  return sorted[count / 2];
+}
 
 bool toolbox_sprx_loaded(pid_t pid, const char *name) {
   uint32_t handle = static_cast<uint32_t>(-1);
@@ -221,8 +276,18 @@ void toolbox_wait_kstuff() {
 }
 
 bool toolbox_wait_exec_settle(pid_t pid, uint32_t gen) {
-  for (uint32_t waited = 0; waited < kShellUiExecSettleMs;
-       waited += kShellUiSettleStepMs) {
+  uint64_t baseline_deltas[kShellUiBaselineSamples] = {};
+  int baseline_count = 0;
+  uint64_t prev_runtime = 0;
+  bool have_prev = false;
+  bool have_baseline = false;
+  uint64_t burst_threshold_us = 0;
+  uint64_t quiet_threshold_us = 0;
+  int burst_hits = 0;
+  int quiet_streak = 0;
+  uint32_t waited = 0;
+
+  for (; waited < kShellUiExecSettleMs; waited += kShellUiSettleStepMs) {
     if (rest_job_cancelled(gen) || !isProcessAlive(pid)) {
       LOG_DEBUG("rest: exec settle aborted pid=%d waited=%u ms",
                 static_cast<int>(pid), waited);
@@ -230,7 +295,78 @@ bool toolbox_wait_exec_settle(pid_t pid, uint32_t gen) {
     }
     if (!rest_wait_ms(gen, kShellUiSettleStepMs))
       return false;
+    const uint32_t elapsed = waited + kShellUiSettleStepMs;
+
+    ShellUiCpuSample sample{};
+    if (!sample_shellui_cpu(pid, sample)) {
+      have_prev = false;
+      continue;
+    }
+    if (!have_prev) {
+      prev_runtime = sample.runtime_us;
+      have_prev = true;
+      continue;
+    }
+    if (sample.runtime_us < prev_runtime) {
+      prev_runtime = sample.runtime_us;
+      continue;
+    }
+    const uint64_t delta_us = sample.runtime_us - prev_runtime;
+    prev_runtime = sample.runtime_us;
+
+    if (!have_baseline) {
+      if (baseline_count < kShellUiBaselineSamples) {
+        baseline_deltas[baseline_count++] = delta_us;
+      }
+      if (baseline_count >= kShellUiBaselineSamples) {
+        const uint64_t baseline = median_u64(baseline_deltas, baseline_count);
+        const uint64_t burst_margin =
+            baseline / 2 > 8000 ? baseline / 2 : 8000;
+        const uint64_t quiet_margin =
+            baseline / 4 > 4000 ? baseline / 4 : 4000;
+        burst_threshold_us = baseline + burst_margin;
+        quiet_threshold_us = baseline + quiet_margin;
+        have_baseline = true;
+        LOG_DEBUG("rest: ShellUI settle baseline=%llu us burst>=%llu us "
+                  "quiet<=%llu us",
+                  static_cast<unsigned long long>(baseline),
+                  static_cast<unsigned long long>(burst_threshold_us),
+                  static_cast<unsigned long long>(quiet_threshold_us));
+      }
+      continue;
+    }
+
+    LOG_DEBUG("rest: settle sample pid=%d t=%u ms cpu_delta_us=%llu "
+              "threads=%d burst_hits=%d quiet=%d",
+              static_cast<int>(pid), elapsed,
+              static_cast<unsigned long long>(delta_us), sample.threads,
+              burst_hits, quiet_streak);
+
+    if (delta_us >= burst_threshold_us) {
+      ++burst_hits;
+      quiet_streak = 0;
+    } else if (delta_us <= quiet_threshold_us) {
+      if (burst_hits >= kShellUiBurstSamples) {
+        ++quiet_streak;
+      } else {
+        quiet_streak = 0;
+      }
+    } else {
+      quiet_streak = 0;
+    }
+
+    if (elapsed >= kShellUiMinSettleMs &&
+        burst_hits >= kShellUiBurstSamples &&
+        quiet_streak >= kShellUiQuietSamples) {
+      LOG_INFO("rest: ShellUI startup burst settled after %u ms",
+               elapsed);
+      return !rest_job_cancelled(gen) && isProcessAlive(pid);
+    }
   }
+
+  LOG_DEBUG("rest: ShellUI exec settle hit %u ms cap (burst_hits=%d "
+            "burst_seen=%d), proceeding",
+            kShellUiExecSettleMs, burst_hits, have_baseline ? 1 : 0);
   return !rest_job_cancelled(gen) && isProcessAlive(pid);
 }
 

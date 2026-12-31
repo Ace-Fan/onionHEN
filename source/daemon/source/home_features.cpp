@@ -188,13 +188,44 @@ bool copy_file(const std::string &src, const std::string &dst) {
   return write_file_atomic(dst, data.data(), data.size());
 }
 
+/* Process-wide authid elevation for app.db / user-data writes.  Raising the
+ * authid from two threads at once nests badly with the old save/restore pair:
+ * the inner scope can record the already-elevated authid as its "previous"
+ * value, and when the scopes unwind the daemon is left with kFullAuthId for
+ * the rest of its life.  Under that authid sceSystemServiceParamGetInt(1)
+ * reports English and sceRegMgrGetStr fails, so the storefront silently turns
+ * into US/en-US and the art logos switch to English.  Keep one shared depth
+ * count so only the outermost scope elevates and restores. */
+std::mutex g_full_auth_mu;
+int g_full_auth_depth = 0;
+uintptr_t g_full_auth_prev = 0;
+
 struct ScopedFullAuth {
-  uintptr_t prev = 0;
-  ScopedFullAuth() { prev = set_proc_authid(getpid(), kFullAuthId); }
-  ~ScopedFullAuth() {
-    if (prev != 0)
-      (void)set_proc_authid(getpid(), prev);
+  bool active = false;
+  ScopedFullAuth() {
+    std::lock_guard<std::mutex> lock(g_full_auth_mu);
+    if (g_full_auth_depth == 0) {
+      const uintptr_t prev = set_proc_authid(getpid(), kFullAuthId);
+      if (prev == 0)
+        return;
+      g_full_auth_prev = prev;
+    }
+    ++g_full_auth_depth;
+    active = true;
   }
+  ~ScopedFullAuth() {
+    if (!active)
+      return;
+    std::lock_guard<std::mutex> lock(g_full_auth_mu);
+    if (g_full_auth_depth > 0 && --g_full_auth_depth == 0) {
+      if (g_full_auth_prev != 0) {
+        (void)set_proc_authid(getpid(), g_full_auth_prev);
+        g_full_auth_prev = 0;
+      }
+    }
+  }
+  ScopedFullAuth(const ScopedFullAuth &) = delete;
+  ScopedFullAuth &operator=(const ScopedFullAuth &) = delete;
 };
 
 /* ------------------------------------------------------------------ */
@@ -969,8 +1000,13 @@ bool read_system_language_enum(int &lang) {
 }
 
 /* PSN account country of the foreground user (falls back to the first user
- * slot with a country set).  Returns a lower-case two-letter code or "". */
-std::string read_psn_country_code() {
+ * slot with a country set).  Returns a lower-case two-letter code or "".
+ * *read_ok is false only when every registry query failed (e.g. RegMgr
+ * rejects the daemon because its authid is transiently elevated); an empty
+ * string with *read_ok true simply means no account country is stored. */
+std::string read_psn_country_code(bool *read_ok) {
+  if (read_ok)
+    *read_ok = false;
   int fg_uid = -1;
   const bool have_fg =
       sceUserServiceGetForegroundUser(&fg_uid) == 0 && fg_uid >= 0;
@@ -980,10 +1016,17 @@ std::string read_psn_country_code() {
     (void)sceUserServiceGetUserName(fg_uid, fg_name, sizeof(fg_name));
 
   std::string first;
+  bool saw_ok = false;
+  bool saw_err = false;
   for (int slot = 1; slot <= 16; ++slot) {
     const long base = static_cast<long>(slot - 1) * kRegUserStride;
     std::string cc;
-    if (!read_reg_string(base + kRegUserNpCountry, cc) || cc.size() != 2)
+    if (!read_reg_string(base + kRegUserNpCountry, cc)) {
+      saw_err = true;
+      continue;
+    }
+    saw_ok = true;
+    if (cc.size() != 2)
       continue;
     if (!std::isalpha(static_cast<unsigned char>(cc[0])) ||
         !std::isalpha(static_cast<unsigned char>(cc[1])))
@@ -993,14 +1036,22 @@ std::string read_psn_country_code() {
     if (!have_fg)
       continue;
     int slot_uid = -1;
-    if (read_reg_int(base + kRegUserUserId, slot_uid) && slot_uid == fg_uid)
+    if (read_reg_int(base + kRegUserUserId, slot_uid) && slot_uid == fg_uid) {
+      if (read_ok)
+        *read_ok = true;
       return cc;
+    }
     std::string slot_name;
     if (fg_name[0] &&
         read_reg_string(base + kRegUserUserName, slot_name) &&
-        slot_name == fg_name)
+        slot_name == fg_name) {
+      if (read_ok)
+        *read_ok = true;
       return cc;
+    }
   }
+  if (read_ok)
+    *read_ok = saw_ok || !saw_err;
   return first;
 }
 
@@ -1097,20 +1148,33 @@ std::string default_country_for_language(int lang) {
   }
 }
 
-StoreLocale resolve_store_locale() {
-  int lang = -1;
-  (void)read_system_language_enum(lang);
-  std::string country = read_psn_country_code();
-  LOG_DEBUG("home_features: locale raw lang=%d country='%s'", lang,
-            country.c_str());
-  for (char &c : country)
-    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-  if (country.size() != 2)
-    country = default_country_for_language(lang);
-  StoreLocale loc;
-  loc.country = country;
-  loc.language = language_tag_for(lang, country);
-  return loc;
+/* Resolve the console storefront/language.  Returns false when the queries
+ * could not be answered reliably; callers must then keep their previous
+ * locale instead of falling back to the US/en-US defaults, otherwise a
+ * transient permission hiccup would flip every art logo to English. */
+bool resolve_store_locale(StoreLocale &loc) {
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    int lang = -1;
+    const bool lang_ok = read_system_language_enum(lang);
+    bool country_ok = false;
+    std::string country = read_psn_country_code(&country_ok);
+    LOG_DEBUG("home_features: locale raw lang=%d country='%s' ok=%d/%d", lang,
+              country.c_str(), static_cast<int>(lang_ok),
+              static_cast<int>(country_ok));
+    if (!lang_ok || !country_ok) {
+      if (attempt < 2)
+        usleep(15 * 1000);
+      continue;
+    }
+    for (char &c : country)
+      c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (country.size() != 2)
+      country = default_country_for_language(lang);
+    loc.country = country;
+    loc.language = language_tag_for(lang, country);
+    return true;
+  }
+  return false;
 }
 
 /* Cache is keyed by storefront + language: logos are localised (each
@@ -1843,15 +1907,22 @@ void *worker_main(void *) {
     }
 
     if (!do_logo && check_now && s.art_logo_enabled) {
-      const StoreLocale cur = resolve_store_locale();
-      if (last_loc_valid && (cur.country != last_loc.country ||
-                             cur.language != last_loc.language)) {
-        LOG_INFO("home_features: storefront changed %s/%s -> %s/%s; "
-                 "refreshing art logos now",
-                 last_loc.country.c_str(), last_loc.language.c_str(),
-                 cur.country.c_str(), cur.language.c_str());
-        do_logo = true;
+      StoreLocale cur{};
+      if (resolve_store_locale(cur)) {
+        if (last_loc_valid && (cur.country != last_loc.country ||
+                               cur.language != last_loc.language)) {
+          LOG_INFO("home_features: storefront changed %s/%s -> %s/%s; "
+                   "refreshing art logos now",
+                   last_loc.country.c_str(), last_loc.language.c_str(),
+                   cur.country.c_str(), cur.language.c_str());
+          do_logo = true;
+        } else if (tick) {
+          const uint64_t now_ms = monotonic_ms();
+          if (now_ms - last_logo_sync_ms >= kLogoPeriodicMs)
+            do_logo = true;
+        }
       } else if (tick) {
+        /* Keep the periodic fallback alive even if this probe failed. */
         const uint64_t now_ms = monotonic_ms();
         if (now_ms - last_logo_sync_ms >= kLogoPeriodicMs)
           do_logo = true;
@@ -1927,20 +1998,32 @@ void *worker_main(void *) {
        * need the daemon's own credentials: resolve the locale before
        * elevating to the full authid required for app.db/user writes. */
       StoreLocale loc;
+      bool have_loc = false;
       if (s.art_logo_enabled) {
-        loc = resolve_store_locale();
-        last_loc = loc;
-        last_loc_valid = true;
-        LOG_INFO("home_features: art logo storefront %s/%s",
-                 loc.country.c_str(), loc.language.c_str());
+        if (resolve_store_locale(loc)) {
+          last_loc = loc;
+          last_loc_valid = true;
+          have_loc = true;
+          LOG_INFO("home_features: art logo storefront %s/%s",
+                   loc.country.c_str(), loc.language.c_str());
+        } else if (last_loc_valid) {
+          loc = last_loc;
+          have_loc = true;
+          LOG_WARN("home_features: storefront query failed; keeping last "
+                   "locale %s/%s",
+                   loc.country.c_str(), loc.language.c_str());
+        } else {
+          LOG_WARN("home_features: storefront query failed; skipping art "
+                   "logo sync");
+        }
       }
-      ScopedFullAuth logo_auth;
       {
         std::lock_guard<std::mutex> lock(g_db_mu);
-        if (s.art_logo_enabled) {
+        ScopedFullAuth logo_auth;
+        if (s.art_logo_enabled && have_loc) {
           n = apply_logos(loc);
           LOG_DEBUG("home_features: art logo sync applied %d", n);
-        } else {
+        } else if (!s.art_logo_enabled) {
           n = restore_all_logos();
           if (n > 0)
             LOG_INFO("home_features: restored %d art logo(s)", n);
@@ -1949,7 +2032,8 @@ void *worker_main(void *) {
       /* The home scene read app.db before this sync finished; ask the toolbox
        * to reload it so freshly applied logos show up without waiting for a
        * manual restart.  A no-op when nothing changed (n == 0). */
-      if (s.art_logo_enabled && n > 0 && request_shellui_home_reload())
+      if (s.art_logo_enabled && have_loc && n > 0 &&
+          request_shellui_home_reload())
         LOG_DEBUG("home_features: home scene reload requested after logo sync");
       (void)n;
     }
@@ -1966,7 +2050,12 @@ bool welcome_hub_apply(bool enabled, bool *changed) {
 
 int art_logo_sync(bool enabled) {
   std::lock_guard<std::mutex> lock(g_db_mu);
-  return enabled ? apply_logos(resolve_store_locale()) : restore_all_logos();
+  if (!enabled)
+    return restore_all_logos();
+  StoreLocale loc{};
+  if (!resolve_store_locale(loc))
+    return 0;
+  return apply_logos(loc);
 }
 
 bool start() noexcept {

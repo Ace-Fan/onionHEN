@@ -1466,79 +1466,143 @@ int apply_logos(const StoreLocale &loc) {
     sqlite3_close(db);
   }
 
-  int applied = 0;
+  struct Job {
+    const Row *row = nullptr;
+    std::string target;
+    std::string orig_path;
+    std::string url_path;
+    std::string orig_info;
+    bool ours = false;
+    bool points_to_us = false;
+    bool ready = false;
+    std::string url;
+    std::string png;
+  };
+  std::vector<Job> jobs;
   for (const Row &r : rows) {
     if (!title_id_ok(r.tid) || !is_store_title(r.tid, r.concept_id))
       continue;
     const std::string folder = appmeta_folder(r.tid);
     if (folder.empty())
       continue;
-    const std::string target = folder + "/logo.png";
-    const std::string orig_path = orig_dir() + "/" + r.tid + ".txt";
-    const std::string url_path = orig_dir() + "/" + r.tid + ".url";
-    const bool ours = file_exists(orig_path);
-    const bool points_to_us =
-        r.logo_info.compare(0, target.size(), target) == 0 &&
-        file_exists(target);
-    if (points_to_us && !ours)
+    Job j;
+    j.row = &r;
+    j.target = folder + "/logo.png";
+    j.orig_path = orig_dir() + "/" + r.tid + ".txt";
+    j.url_path = orig_dir() + "/" + r.tid + ".url";
+    j.orig_info = r.logo_info;
+    j.ours = file_exists(j.orig_path);
+    j.points_to_us = r.logo_info.compare(0, j.target.size(), j.target) == 0 &&
+                     file_exists(j.target);
+    if (j.points_to_us && !j.ours)
       continue; /* the page already points at that file: leave it alone */
-    if (!ours && !r.logo_info.empty())
+    if (!j.ours && !r.logo_info.empty())
       continue; /* the page already has its own logo: leave it alone */
+    jobs.push_back(std::move(j));
+  }
+  if (jobs.empty())
+    return 0;
 
-    std::string url;
-    if (!lookup_logo_url(r.concept_id, loc, url) || url.empty())
-      continue;
+  ensure_curl();
 
-    /* Already applied from this exact store URL: nothing to refresh.  A
-     * different URL (e.g. storefront switched to HK) re-downloads and bumps
-     * the ts= so the home screen reloads the image. */
-    if (points_to_us) {
-      std::string applied_url;
-      if (read_file(url_path, applied_url, 2048) && trim(applied_url) == url)
+  struct JobQueue {
+    std::vector<Job> *jobs = nullptr;
+    const StoreLocale *loc = nullptr;
+    std::atomic<size_t> next{0};
+  };
+  JobQueue queue;
+  queue.jobs = &jobs;
+  queue.loc = &loc;
+  auto run_jobs = [](void *arg) -> void * {
+    auto *q = static_cast<JobQueue *>(arg);
+    for (;;) {
+      const size_t i = q->next.fetch_add(1);
+      if (i >= q->jobs->size())
+        break;
+      Job &j = (*q->jobs)[i];
+
+      std::string url;
+      if (!lookup_logo_url(j.row->concept_id, *q->loc, url) || url.empty())
         continue;
-    }
 
-    std::string png;
-    long status = 0;
-    if (!http_get(url, png, status, kMaxLogoBytes) || status != 200) {
-      LOG_WARN("home_features: logo download failed for %s (status %ld)",
-               r.tid.c_str(), status);
-      continue;
-    }
-    bool is_png = png.size() > 64 &&
-                  png.compare(0, 8, "\x89PNG\r\n\x1a\n", 8) == 0;
-    if (!is_png) {
-      std::string converted;
-      if (convert_webp_to_png(png, converted)) {
-        png.swap(converted);
-        is_png = png.size() > 64 &&
-                 png.compare(0, 8, "\x89PNG\r\n\x1a\n", 8) == 0;
+      /* Already applied from this exact store URL: nothing to refresh.  A
+       * different URL (e.g. storefront switched to HK) re-downloads and bumps
+       * the ts= so the home screen reloads the image. */
+      if (j.points_to_us) {
+        std::string applied_url;
+        if (read_file(j.url_path, applied_url, 2048) &&
+            trim(applied_url) == url)
+          continue;
       }
-    }
-    if (!is_png) {
-      LOG_WARN("home_features: logo for %s is not PNG/WebP (%zu bytes)",
-               r.tid.c_str(), png.size());
-      continue;
-    }
 
-    if (!ours) {
-      if (!write_file_atomic(orig_path, r.logo_info.data(),
-                             r.logo_info.size())) {
+      std::string png;
+      long status = 0;
+      if (!http_get(url, png, status, kMaxLogoBytes) || status != 200) {
+        LOG_WARN("home_features: logo download failed for %s (status %ld)",
+                 j.row->tid.c_str(), status);
+        continue;
+      }
+      bool is_png = png.size() > 64 &&
+                    png.compare(0, 8, "\x89PNG\r\n\x1a\n", 8) == 0;
+      if (!is_png) {
+        std::string converted;
+        if (convert_webp_to_png(png, converted)) {
+          png.swap(converted);
+          is_png = png.size() > 64 &&
+                   png.compare(0, 8, "\x89PNG\r\n\x1a\n", 8) == 0;
+        }
+      }
+      if (!is_png) {
+        LOG_WARN("home_features: logo for %s is not PNG/WebP (%zu bytes)",
+                 j.row->tid.c_str(), png.size());
+        continue;
+      }
+      j.url = std::move(url);
+      j.png = std::move(png);
+      j.ready = true;
+    }
+    return nullptr;
+  };
+
+  /* Store lookups and image downloads dominate a cold sync (seconds each,
+   * previously serial).  Fan them out over a few workers; app.db updates
+   * stay serial below. */
+  const size_t worker_count = std::min<size_t>(4, jobs.size());
+  void *(*run_jobs_fn)(void *) = run_jobs;
+  std::vector<pthread_t> threads;
+  threads.reserve(worker_count > 0 ? worker_count - 1 : 0);
+  for (size_t t = 1; t < worker_count; ++t) {
+    pthread_t th {};
+    if (pthread_create(&th, nullptr, run_jobs_fn, &queue) == 0)
+      threads.push_back(th);
+  }
+  (void)run_jobs_fn(&queue);
+  for (pthread_t th : threads)
+    (void)pthread_join(th, nullptr);
+
+  int applied = 0;
+  for (Job &j : jobs) {
+    if (!j.ready)
+      continue;
+    if (!j.ours) {
+      if (!write_file_atomic(j.orig_path, j.orig_info.data(),
+                             j.orig_info.size())) {
         LOG_ERROR("home_features: cannot record original logo info for %s",
-                  r.tid.c_str());
+                  j.row->tid.c_str());
         continue;
       }
-      const std::string bak = target + ".onionbak";
-      if (file_exists(target) && !file_exists(bak))
-        (void)rename(target.c_str(), bak.c_str());
+      const std::string bak = j.target + ".onionbak";
+      if (file_exists(j.target) && !file_exists(bak))
+        (void)rename(j.target.c_str(), bak.c_str());
     }
-    if (!write_file_atomic(target, png.data(), png.size())) {
-      LOG_ERROR("home_features: cannot write %s", target.c_str());
+    if (!write_file_atomic(j.target, j.png.data(), j.png.size())) {
+      LOG_ERROR("home_features: cannot write %s", j.target.c_str());
       continue;
     }
-    (void)write_file_atomic(url_path, url.data(), url.size());
+    (void)write_file_atomic(j.url_path, j.url.data(), j.url.size());
     const std::string value =
-        target + "?ts=" + std::to_string(static_cast<long long>(time(nullptr)));
+        j.target + "?ts=" +
+        std::to_string(static_cast<long long>(time(nullptr)));
     bool updated = false;
     sqlite3 *db = nullptr;
     if (sqlite3_open_v2(kAppDb, &db, SQLITE_OPEN_READWRITE, nullptr) ==
@@ -1551,7 +1615,8 @@ int apply_logos(const StoreLocale &loc) {
               "localConceptId=?2",
               -1, &st, nullptr) == SQLITE_OK) {
         sqlite3_bind_text(st, 1, value.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 2, r.local_cid.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, j.row->local_cid.c_str(), -1,
+                          SQLITE_TRANSIENT);
         updated = sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(db) > 0;
       }
       sqlite3_finalize(st);
@@ -1559,10 +1624,11 @@ int apply_logos(const StoreLocale &loc) {
     }
     if (updated) {
       ++applied;
-      LOG_INFO("home_features: art logo applied for %s (%s)", r.tid.c_str(),
-               url.c_str());
+      LOG_INFO("home_features: art logo applied for %s (%s)",
+               j.row->tid.c_str(), j.url.c_str());
     } else {
-      LOG_WARN("home_features: logo db update failed for %s", r.tid.c_str());
+      LOG_WARN("home_features: logo db update failed for %s",
+               j.row->tid.c_str());
     }
   }
   return applied;
@@ -1674,6 +1740,8 @@ void restart_shellui_for_toolbox() {
 
 void *worker_main(void *) {
   uint64_t last_logo_sync_ms = 0;
+  StoreLocale last_loc;
+  bool last_loc_valid = false;
   for (;;) {
     bool do_welcome = false;
     bool do_restart = false;
@@ -1737,9 +1805,19 @@ void *worker_main(void *) {
     }
 
     if (!do_logo && tick && s.art_logo_enabled) {
-      const uint64_t now_ms = monotonic_ms();
-      if (now_ms - last_logo_sync_ms >= kLogoPeriodicMs)
+      const StoreLocale cur = resolve_store_locale();
+      if (last_loc_valid && (cur.country != last_loc.country ||
+                             cur.language != last_loc.language)) {
+        LOG_INFO("home_features: storefront changed %s/%s -> %s/%s; "
+                 "refreshing art logos now",
+                 last_loc.country.c_str(), last_loc.language.c_str(),
+                 cur.country.c_str(), cur.language.c_str());
         do_logo = true;
+      } else {
+        const uint64_t now_ms = monotonic_ms();
+        if (now_ms - last_logo_sync_ms >= kLogoPeriodicMs)
+          do_logo = true;
+      }
     }
 
     bool tick_logo_soon = false;
@@ -1766,7 +1844,7 @@ void *worker_main(void *) {
            * together with the hub visibility.  Re-apply the art logos right
            * away instead of waiting for the next periodic (5 min) sync,
            * otherwise the old-language wordmark stays on screen for minutes. */
-          if (user_change && s.art_logo_enabled)
+          if (s.art_logo_enabled)
             tick_logo_soon = true;
           /* Soft refresh first: the injected ShellUI toolbox reloads the home
            * scene (NPXS40002) and re-reads app.db, so the change shows up
@@ -1813,6 +1891,8 @@ void *worker_main(void *) {
       StoreLocale loc;
       if (s.art_logo_enabled) {
         loc = resolve_store_locale();
+        last_loc = loc;
+        last_loc_valid = true;
         LOG_INFO("home_features: art logo storefront %s/%s",
                  loc.country.c_str(), loc.language.c_str());
       }
@@ -1828,6 +1908,11 @@ void *worker_main(void *) {
             LOG_INFO("home_features: restored %d art logo(s)", n);
         }
       }
+      /* The home scene read app.db before this sync finished; ask the toolbox
+       * to reload it so freshly applied logos show up without waiting for a
+       * manual restart.  A no-op when nothing changed (n == 0). */
+      if (s.art_logo_enabled && n > 0 && request_shellui_home_reload())
+        LOG_DEBUG("home_features: home scene reload requested after logo sync");
       (void)n;
     }
   }

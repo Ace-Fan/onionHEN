@@ -1157,6 +1157,9 @@ void append_toolbox_about_group(ps5ui::Group& g) {
                        ps5ui::Style::Center)
                 .label("id_about_contributor_modmycon",
                        "Modmycon — github.com/Modmycon", ps5ui::Style::Center)
+                .label("id_about_contributor_songwufan",
+                       "songwufan/Kris — github.com/Ace-Fan",
+                       ps5ui::Style::Center)
                 .label("id_about_testers", toolbox_i18n::tr("about.testers"),
                        ps5ui::Style::Center)
                 .label("id_about_testers_intro",
